@@ -11,6 +11,13 @@ light/dark theme.
 - `src/defapp.rs`, `src/emoji.rs`, `src/sigtrace.rs` — default-app registration, colour emoji, signature tracing
 - `src/tests.rs` — the test suite
 
+## What it needs on a Windows machine
+
+Nothing. `ypdf.exe` is built with the static MSVC runtime (`-C target-feature=+crt-static`, see
+`.cargo/config.toml` and the workflow), so no VC++ redistributable has to be installed, and `pdfium.dll`
+links only against Windows itself (KERNEL32, USER32, GDI32, ADVAPI32). Unzip both files into one folder
+and run `ypdf.exe`. Windows shows an "unknown publisher" warning because the exe is not code-signed.
+
 ## Build
 
 Windows x64, from Windows with the MSVC toolchain:

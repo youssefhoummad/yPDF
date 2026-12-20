@@ -1,0 +1,753 @@
+diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/.github/workflows/build-windows-x64.yml new/.github/workflows/build-windows-x64.yml
+--- fixed_tree/.github/workflows/build-windows-x64.yml	1970-01-01 00:00:00.000000000 +0000
++++ new/.github/workflows/build-windows-x64.yml	2026-12-20 09:01:50.772760448 +0100
+@@ -0,0 +1,64 @@
++# Builds ypdf.exe for Windows x64 on a Windows runner, which already has the MSVC toolchain, and ships it
++# together with the pdfium.dll it loads from its own folder. Nothing is published unless this workflow runs:
++# a push to main or a tag builds and uploads an artifact, a tag also attaches both files to a release, and
++# a manual run does the same as a push. The application source is untouched by this file.
++name: build-windows-x64
++
++on:
++  push:
++    branches: [main]
++    tags: ['v*']
++  workflow_dispatch:
++
++permissions:
++  contents: write
++
++jobs:
++  build:
++    runs-on: windows-latest
++    steps:
++      - uses: actions/checkout@v4
++
++      - name: Rust toolchain (x86_64-pc-windows-msvc)
++        uses: dtolnay/rust-toolchain@stable
++        with:
++          targets: x86_64-pc-windows-msvc
++
++      - name: Cache cargo
++        uses: actions/cache@v4
++        with:
++          path: |
++            ~/.cargo/registry
++            ~/.cargo/git
++            target
++          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
++          restore-keys: ${{ runner.os }}-cargo-
++
++      - name: Build
++        run: cargo build --release --target x86_64-pc-windows-msvc
++
++      - name: Collect the exe and its pdfium.dll
++        shell: pwsh
++        run: |
++          $ErrorActionPreference = 'Stop'
++          Invoke-WebRequest -Uri 'https://github.com/bblanchon/pdfium-binaries/releases/latest/download/pdfium-win-x64.tgz' -OutFile pdfium.tgz
++          tar -xzf pdfium.tgz
++          New-Item -ItemType Directory -Force dist | Out-Null
++          Copy-Item 'target/x86_64-pc-windows-msvc/release/ypdf.exe' dist/
++          Copy-Item 'bin/pdfium.dll' dist/
++          Get-ChildItem dist | Format-Table Name, Length
++          Get-FileHash dist/ypdf.exe -Algorithm SHA256 | Format-List
++
++      - name: Artifact
++        uses: actions/upload-artifact@v4
++        with:
++          name: ypdf-windows-x64
++          path: dist/
++
++      - name: Release (tags only)
++        if: startsWith(github.ref, 'refs/tags/')
++        uses: softprops/action-gh-release@v2
++        with:
++          files: |
++            dist/ypdf.exe
++            dist/pdfium.dll
+diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/.gitignore new/.gitignore
+--- fixed_tree/.gitignore	1970-01-01 00:00:00.000000000 +0000
++++ new/.gitignore	2026-12-20 09:01:50.769756399 +0100
+@@ -0,0 +1,3 @@
++/target
++**/*.tmp
++*.pdf.tmp
+diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/CHANGES.md new/CHANGES.md
+--- fixed_tree/CHANGES.md	2026-12-20 02:13:46.000000000 +0100
++++ new/CHANGES.md	2026-12-20 08:39:23.765901174 +0100
+@@ -1,3 +1,51 @@
++# ypdf 2.0.0 — round three: the file is copied once, not six times
++
++`Cargo.toml` and `Cargo.lock` are untouched. The diff of this round is `ypdf-fixes-3.diff` in this zip.
++It touches three files and each one can be reverted on its own.
++
++## What was wrong
++
++Opening a file allocated six full copies of it and had four of them alive at the same moment. For a 192 MB
++scanned book: 1153 MB allocated, 769 MB peak, 576 MB resident afterwards.
++
++1. `main.rs` `build_doc`: `std::fs::read` — the file itself.
++2. `main.rs` `build_doc`: `load_pdf_from_byte_vec(file_bytes.clone())` — the copy pdfium owns.
++3. `main.rs` `disk_annots`: `Pdf::open(data.to_vec())` — a copy handed to the in-house parser.
++4. `pdfinc.rs` `Pdf::open`: `data.clone()` into `Pdf.data` — the parser copied it again.
++5. `main.rs` `build_doc`: `src_bytes.clone()` for the direction read.
++6. `pdfinc.rs` `Pdf::open`: `data.clone()` again, for the same read.
++
++Plus, per open document, the render thread loaded its own document with `b.clone()`: a third resident copy.
++
++## What changed
++
++- `src/pdfinc.rs`: `Pdf.data` is `Arc<Vec<u8>>`; `open()` takes `impl Into<Arc<Vec<u8>>>`, so a `Vec` is moved in
++  and an `Arc` is reused and neither is copied. The two places that build new output bytes still copy on purpose.
++- `src/main.rs`: `Src::Bytes` holds `Arc<Vec<u8>>` (`Src::bytes` / `Src::shared`); `disk_annots` takes the shared
++  buffer; `build_doc` reads the file once and only pdfium gets a copy; the direction read reuses it. The render
++  thread loads its document with `SharedDoc`, which lets pdfium borrow the tab's buffer
++  (`load_pdf_from_byte_slice`) and keeps the `Arc` next to the document so it outlives it. That is the one `unsafe`
++  in this change, commented at the site.
++- `src/tests.rs`: three measurement tests (`YP_MEASURE=1`, `--test-threads=1`) that report bytes allocated, peak and
++  resident for one call, so the numbers below can be reproduced rather than trusted.
++
++## Measured, same 192 MB scanned-style PDF (20 pages, one 10 MB image each)
++
++| | before | after |
++|---|---|---|
++| whole open: allocated / peak | 1153 MB / 769 MB | 384 MB / 384 MB |
++| parser path (annotation import + direction) | 769 MB / 384 MB | 0 / 0 |
++| render thread's document, per open document | 192 MB | 0 MB |
++| resident after open and first render | 576 MB | 384 MB |
++
++Two copies are the floor: the tab's `Arc` and the buffer pdfium takes by value. `cargo test`: 92 passed, 0 failed.
++
++## Note on building on Linux
++
++`rfd` with `default-features = false` has no backend on Linux; `cargo build` there fails with
++"choose at least one backend". Add `features = ["xdg-portal", "async-std"]` to build and test on Linux. The
++Windows build is unaffected.
++
+ # ypdf 2.0.0 — analysis, cleanup and fixes
+ 
+ This is the source she sent (`ypdf-modern-src-69fc9b6b`) plus the changes below.
+diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/README.md new/README.md
+--- fixed_tree/README.md	1970-01-01 00:00:00.000000000 +0000
++++ new/README.md	2026-12-20 09:01:50.773373439 +0100
+@@ -0,0 +1,29 @@
++# yPDF
++
++A PDF reader for Windows written in Rust with egui/eframe, with Arabic shaping and harakat handling,
++annotations (highlights, notes, pen, shapes, signatures, stamps), a page organiser, printing, and a
++light/dark theme.
++
++- `src/main.rs` — the window, the page view, every panel
++- `src/arabic.rs`, `src/aredit.rs` — Arabic shaping and the text field widget
++- `src/pdfinc.rs` — the in-house PDF object layer (annotation writing, incremental updates)
++- `src/print.rs`, `src/print_modern.rs` — the classic and modern Windows print dialogs
++- `src/defapp.rs`, `src/emoji.rs`, `src/sigtrace.rs` — default-app registration, colour emoji, signature tracing
++- `src/tests.rs` — the test suite
++
++## Build
++
++Windows x64, from Windows with the MSVC toolchain:
++
++    cargo build --release --target x86_64-pc-windows-msvc
++
++The exe needs `pdfium.dll` in the same folder. `BUILD.md` has the cross-compile recipe and the Linux
++build notes.
++
++GitHub Actions builds both files on every push to `main` and attaches them to a release when a tag is
++pushed: see `.github/workflows/build-windows-x64.yml`.
++
++## Licence
++
++GPL-3.0-or-later (see the SPDX headers in the source). `assets/NotoNaskh.ttf` is under the SIL Open Font
++License.
+diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/src/main.rs new/src/main.rs
+--- fixed_tree/src/main.rs	2026-12-20 01:27:07.000000000 +0100
++++ new/src/main.rs	2026-12-20 09:06:17.994026956 +0100
+@@ -20,7 +20,35 @@
+ static NEXT_UID: AtomicU64 = AtomicU64::new(1);
+ fn next_uid() -> u64 { NEXT_UID.fetch_add(1, Ordering::Relaxed) }
+ 
+-enum Src { Bytes(Vec<u8>) }
++enum Src { Bytes(Arc<Vec<u8>>) }
++
++impl Src {
++    /// The one owner of a document's bytes. Everything that needs them takes an `Arc` clone, which copies nothing.
++    fn bytes(v: Vec<u8>) -> Arc<Src> { Self::shared(Arc::new(v)) }
++
++    /// The same, when the bytes are already behind an `Arc`.
++    fn shared(v: Arc<Vec<u8>>) -> Arc<Src> { Arc::new(Src::Bytes(v)) }
++}
++
++/// A document the render thread reads from the bytes the tab already holds. pdfium only needs the buffer to stay
++/// alive and unchanged while the document is open, so loading it this way copies nothing; the owning `Vec` would be
++/// a second full copy of the file for every open document.
++struct SharedDoc {
++    /// declared before `_bytes`: the document is dropped before the buffer it points into is released
++    doc: PdfDocument<'static>,
++    _bytes: Arc<Vec<u8>>,
++}
++
++impl SharedDoc {
++    fn load(p: &'static Pdfium, bytes: &Arc<Vec<u8>>) -> Option<Self> {
++        let doc = p.load_pdf_from_byte_slice(bytes.as_slice(), None).ok()?;
++        // SAFETY: `doc` points into the buffer behind `bytes`. That buffer is behind an `Arc` moved into this
++        // struct, so it stays alive as long as the document, never moves, and is never written to. The document is
++        // declared first, so it is closed before the `Arc` is released.
++        let doc: PdfDocument<'static> = unsafe { std::mem::transmute(doc) };
++        Some(SharedDoc { doc, _bytes: bytes.clone() })
++    }
++}
+ 
+ type Queue = Arc<(std::sync::Mutex<Vec<Job>>, std::sync::Condvar)>;
+ type Inflight = Arc<std::sync::Mutex<Option<(u64, usize, u32, bool)>>>;
+@@ -59,7 +87,7 @@
+     let (rtx, rrx) = mpsc::channel::<Res>();
+     let (q2, f2) = (queue.clone(), inflight.clone());
+     let _ = std::thread::Builder::new().name("render".into()).stack_size(8 << 20).spawn(move || {
+-        let mut docs: HashMap<u64, Option<PdfDocument<'static>>> = HashMap::new();
++        let mut docs: HashMap<u64, Option<SharedDoc>> = HashMap::new();
+         loop {
+             let j = {
+                 let (m, cv) = &*q2;
+@@ -78,10 +106,10 @@
+             }
+             let d = docs.entry(j.uid).or_insert_with(|| match &*j.src {
+                 // a panic while loading a damaged file must not end the render thread (pages would stay blank for good)
+-                Src::Bytes(b) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.load_pdf_from_byte_vec(b.clone(), None).ok())).ok().flatten(),
++                Src::Bytes(b) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| SharedDoc::load(p, b))).ok().flatten(),
+             });
+             let tr0 = std::time::Instant::now();
+-            let img = d.as_ref().and_then(|d| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render_img(d, j.page, j.w, j.paper))).ok().flatten());
++            let img = d.as_ref().and_then(|d| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render_img(&d.doc, j.page, j.w, j.paper))).ok().flatten());
+             if tlog_on() && tr0.elapsed().as_millis() > 120 { tlog(&format!("slow render: page {} w {} thumb {} took {:?}", j.page, j.w, j.thumb, tr0.elapsed())); }
+             let ok = rtx.send(Res { uid: j.uid, page: j.page, w: j.w, thumb: j.thumb, paper: j.paper, img }).is_ok();
+             *f2.lock().unwrap_or_else(|e| e.into_inner()) = None;
+@@ -711,6 +739,12 @@
+         "Close this one" => "أغلق الحالي",
+         "Clear invalid document history from Recent List when restarting" => "امسح سجل المستندات غير الصالحة من قائمة الأخيرة عند إعادة التشغيل",
+         "When this is on, closing the app shuts every tab at once without asking. When it is off, it asks first." => "ملي يكون مفعّل، ملي كتسد التطبيق كيتسد كلشي مرة وحدة بلا ما يسولك. وملي يكون مطفي، كيسول قبل.",
++        "Printing" => "الطباعة",
++        "Print comments and highlights" => "طباعة التعليقات والتظليل",
++        "When this is on, comments, highlights, pen marks, signatures and stamps are printed on the page." => "ملي يكون مفعّل، التعليقات والتظليل وخطوط القلم والتواقيع والأختام كتطبع على الورقة.",
++        "Print window" => "واجهة الطباعة",
++        "Modern" => "الحديثة",
++        "Classic" => "القديمة",
+         "Restore the tabs from the last session" => "استعد تبويبات آخر جلسة",
+         "When this is on, the tabs that were open come back the next time the app starts." => "ملي يكون مفعّل، التبويبات اللي كانت محلولة كترجع ملي كتحل التطبيق من جديد.",
+         "Enable area capture with right-click drag" => "فعّل التقاط منطقة بالسحب بالزر الأيمن",
+@@ -1675,7 +1709,7 @@
+     }
+     if sizes.is_empty() { return Err("no images".into()); }
+     let bytes = doc.save_to_bytes().map_err(|e| format!("{e:?}"))?;
+-    Ok((Arc::new(Src::Bytes(bytes)), sizes))
++    Ok((Src::bytes(bytes), sizes))
+ }
+ 
+ /// One filled page of the given size and colour.
+@@ -1685,7 +1719,7 @@
+     let r = PdfPagePathObject::new_rect(&doc, PdfRect::new_from_values(0.0, 0.0, h, w), None, None, Some(PdfColor::new(rgb[0], rgb[1], rgb[2], 255))).map_err(|e| format!("{e:?}"))?;
+     page.objects_mut().add_path_object(r).map_err(|e| format!("{e:?}"))?;
+     let bytes = doc.save_to_bytes().map_err(|e| format!("{e:?}"))?;
+-    Ok((Arc::new(Src::Bytes(bytes)), vec![(w, h)]))
++    Ok((Src::bytes(bytes), vec![(w, h)]))
+ }
+ 
+ fn fl_radio(ui: &mut egui::Ui, on: bool, label: &str) -> bool {
+@@ -1741,12 +1775,12 @@
+ 
+ fn tlog_init() {
+     TLOG.get_or_init(|| {
+-        let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|x| x.to_path_buf()));
++        // written in the app's own folder: a distributed build must not scatter logs beside the exe
+         let env_on = std::env::var("YPDF_TIMING").map(|v| !v.is_empty() && v != "0").unwrap_or(false);
+-        let marker = exe_dir.as_ref().map_or(false, |d| d.join("ypdf-timing.on").exists()) || app_dir().join("ypdf-timing.on").exists();
++        let dir = app_dir();
++        let marker = dir.join("ypdf-timing.on").exists();
+         if !env_on && !marker { return None; }
+-        let open = |p: PathBuf| std::fs::OpenOptions::new().create(true).append(true).open(p).ok();
+-        let f = exe_dir.and_then(|d| open(d.join("ypdf-timing.log"))).or_else(|| open(app_dir().join("ypdf-timing.log")))?;
++        let f = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("ypdf-timing.log")).ok()?;
+         T0.get_or_init(std::time::Instant::now);
+         let m = std::sync::Mutex::new(f);
+         {
+@@ -1783,11 +1817,11 @@
+ fn build_pages(p: &'static Pdfium, src: &Arc<Src>, plan: &[Plan], exts: &[Arc<Src>]) -> Result<Built, String> {
+     let t0 = std::time::Instant::now();
+     let Src::Bytes(b) = &**src;
+-    let old = p.load_pdf_from_byte_vec(b.clone(), None).map_err(|e| format!("{e:?}"))?;
++    let old = p.load_pdf_from_byte_vec((**b).clone(), None).map_err(|e| format!("{e:?}"))?;
+     let mut ext_docs: Vec<PdfDocument<'static>> = vec![];
+     for e in exts {
+         let Src::Bytes(eb) = &**e;
+-        ext_docs.push(p.load_pdf_from_byte_vec(eb.clone(), None).map_err(|e| format!("{e:?}"))?);
++        ext_docs.push(p.load_pdf_from_byte_vec((**eb).clone(), None).map_err(|e| format!("{e:?}"))?);
+     }
+     let t_load = t0.elapsed();
+     let mut nd = p.create_new_pdf().map_err(|e| format!("{e:?}"))?;
+@@ -2488,14 +2522,16 @@
+         let mut it = l.split_whitespace();
+         match it.next() {
+             Some("S") => {
+-                let v: Vec<f32> = it.filter_map(|x| x.parse().ok()).collect();
++                // a hand-edited or damaged file can hold "nan" and "inf", which parse as f32 and then poison
++                // every coordinate they touch; they are not numbers a signature can have
++                let v: Vec<f32> = it.filter_map(|x| x.parse::<f32>().ok()).filter(|x| x.is_finite()).collect();
+                 if v.len() >= 5 {
+                     out.push(Sig { ar: v[0].clamp(0.05, 50.0), base: [v[1] as u8, v[2] as u8, v[3] as u8], wrel: v[4].clamp(0.002, 0.2), strokes: vec![] });
+                 }
+             }
+             Some("P") => {
+                 if let Some(s) = out.last_mut() {
+-                    let pts: Vec<(f32, f32)> = it.filter_map(|p| p.split_once(',').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))).collect();
++                    let pts: Vec<(f32, f32)> = it.filter_map(|p| p.split_once(',').and_then(|(a, b)| Some((a.parse::<f32>().ok()?, b.parse::<f32>().ok()?)))).filter(|(x, y)| x.is_finite() && y.is_finite()).collect();
+                     if pts.len() >= 2 {
+                         s.strokes.push(pts);
+                     }
+@@ -2783,6 +2819,12 @@
+     page_focus: bool,
+     set_tab: usize,
+     set_opts: [bool; 5],
++    /// «طباعة التعليقات والتظليل»: draw the annotations onto the pages before printing them.
++    print_annots: bool,
++    /// «واجهة الطباعة»: 0 = the modern window, 1 = the classic one. Applies to the next print.
++    print_ui: u8,
++    /// The annotated copy handed to the print window. It is kept here because the window holds a pointer to it.
++    print_keep: Option<PdfDocument<'static>>,
+     set_tog: [bool; 3],
+     author: String,
+     covers: HashMap<PathBuf, egui::TextureHandle>,
+@@ -2923,9 +2965,9 @@
+     b.iter().map(|&x| x as char).collect()
+ }
+ 
+-fn disk_annots(data: &[u8]) -> Vec<Vec<DiskAnn>> {
++fn disk_annots(data: &Arc<Vec<u8>>) -> Vec<Vec<DiskAnn>> {
+     use pdfinc::Obj;
+-    let Ok(pdf) = pdfinc::Pdf::open(data.to_vec()) else { return vec![] };
++    let Ok(pdf) = pdfinc::Pdf::open(data.clone()) else { return vec![] };
+     let rgb = |o: Option<&Obj>| -> Option<[u8; 3]> {
+         let a = o?.arr()?;
+         let v: Vec<f64> = a.iter().filter_map(|x| x.num()).collect();
+@@ -3258,13 +3300,15 @@
+ /// Everything a newly opened file needs, built off the UI thread: the bytes are read once and shared
+ /// by pdfium, the annotation import and the tab.
+ fn build_doc(p: &'static Pdfium, path: PathBuf, dir: Option<bool>) -> Result<(Doc, u64), (PathBuf, String)> {
+-    // the file is read from disk once; pdfium, the annotation import and the tab all use these bytes
+-    let file_bytes = match std::fs::read(&path) {
+-        Ok(b) => b,
++    // the file is read from disk once and every later reader borrows or shares these bytes: the only full copy
++    // left on this path is the one pdfium insists on owning
++    let file_bytes: Arc<Vec<u8>> = match std::fs::read(&path) {
++        Ok(b) => Arc::new(b),
+         Err(e) => return Err((path, format!("{e:?}"))),
+     };
+     let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+-    let pdf = match p.load_pdf_from_byte_vec(file_bytes.clone(), None) {
++    // pdfium takes the buffer by value and keeps it for the life of the document, so this copy can not be avoided
++    let pdf = match p.load_pdf_from_byte_vec((*file_bytes).clone(), None) {
+         Ok(pdf) => pdf,
+         Err(e) => return Err((path, format!("{e:?}"))),
+     };
+@@ -3273,7 +3317,12 @@
+     let (imp_notes, imp_ink, imp_extras, imp_marks, imp_cnt) = import_annots(&pdf, &disk_annots(&file_bytes));
+     let has_text = doc_has_text(&pdf);
+     let imp_stk: Vec<Placed> = EMOJI_IMP.lock().map(|g| g.iter().map(|(pg, pos, rot, sc, k)| Placed { rot: *rot, scale: *sc, page: *pg, pos: *pos, idx: *k }).collect()).unwrap_or_default();
+-    let src_bytes: Vec<u8> = if imp_cnt.iter().sum::<usize>() > 0 { pdf.save_to_bytes().unwrap_or_else(|_| file_bytes.clone()) } else { file_bytes };
++    let src_bytes: Arc<Vec<u8>> = if imp_cnt.iter().sum::<usize>() > 0 {
++        // the imported annotations make a new document: a real second buffer, not a copy of the old one
++        pdf.save_to_bytes().map(Arc::new).unwrap_or_else(|_| file_bytes.clone())
++    } else {
++        file_bytes.clone()
++    };
+     let mut fc: Vec<(usize, String)> = vec![];
+     for pi in 0..n {
+         if let Ok(pg) = pdf.pages().get(pi as i32) {
+@@ -3311,7 +3360,7 @@
+         title,
+         pdf,
+         uid: next_uid(),
+-        src: Arc::new(Src::Bytes(src_bytes)),
++        src: Src::shared(src_bytes),
+         sizes,
+         ink: imp_ink,
+         marks: imp_marks,
+@@ -4349,6 +4398,7 @@
+         t.push_str(&format!("lang={}\ntheme={}\npaper={}\nnote_font={}\n", lang(), if theme_auto() { 3 } else { theme() }, PAPER_IX.with(|c| c.get()), NOTE_FONT.with(|c| c.get())));
+         let fam = FAMS.with(|f| f.borrow().get(NOTE_FAM.with(|c| c.get())).map(|x| x.0.clone()).unwrap_or_default());
+         t.push_str(&format!("note_fam={}\naccent={}\n", fam, accent_mode()));
++        t.push_str(&format!("print_annots={}\nprint_ui={}\n", b(self.print_annots), self.print_ui));
+         t.push_str(&format!("tog={}\nopts={}\n", self.set_tog.iter().map(|x| b(*x)).collect::<Vec<_>>().join(","), self.set_opts.iter().map(|x| b(*x)).collect::<Vec<_>>().join(",")));
+         for (p, r) in self.doc_dirs.iter().rev().take(200) { t.push_str(&format!("docdir={}{}\n", if *r { "R" } else { "L" }, p.replace(['\n', '\r'], " "))); }
+         for (p, z) in self.doc_zooms.iter().rev().take(200) { t.push_str(&format!("doczoom={:.3}|{}\n", z, p.replace(['\n', '\r'], " "))); }
+@@ -4378,6 +4428,8 @@
+             // both switches are read exactly as saved: neither is recomputed from the other, so a launch can
+             // never change what she set
+         }
++        if let Some(v) = setting(&kv, "print_annots") { self.print_annots = v.trim() == "1"; }
++        if let Some(v) = setting(&kv, "print_ui") { self.print_ui = v.trim().parse::<u8>().unwrap_or(0).min(1); }
+         if let Some(_v) = setting(&kv, "emoji") { self.emoji_on = true; }
+         if let Some(v) = setting(&kv, "notify_default") { self.def_notify = v.trim() == "1"; }
+         for (k, v) in kv.iter() {
+@@ -6656,6 +6708,20 @@
+                                 }
+                             });
+                             ui.add_space(16.0);
++                            head(ui, &tr("Printing"));
++                            panel(ui, &mut |ui| {
++                                let mut on = self.print_annots;
++                                if fl_check(ui, &mut on, &tr("Print comments and highlights")).changed() { self.print_annots = on; }
++                                ui.add_space(4.0);
++                                wl_text(ui, &tr("When this is on, comments, highlights, pen marks, signatures and stamps are printed on the page."), 12.0, |t| egui::RichText::new(t).size(12.0).color(c_muted()));
++                                ui.add_space(12.0);
++                                wl_text(ui, &sh(&tr("Print window")), 13.0, |t| egui::RichText::new(t).size(13.0).color(c_txt()));
++                                ui.add_space(6.0);
++                                let mut sel = self.print_ui as usize;
++                                let labels = [tr("Modern"), tr("Classic")];
++                                if fl_seg(ui, &mut sel, &labels) { self.print_ui = sel as u8; }
++                            });
++                            ui.add_space(16.0);
+                             head(ui, &tr("Application Language"));
+                             panel(ui, &mut |ui| {
+                                 let langs = ["English", "Arabic"];
+@@ -9823,14 +9889,13 @@
+                         let (tx, rx) = mpsc::channel::<InsRes>();
+                         let _ = std::thread::Builder::new().name("org-insert".into()).stack_size(16 << 20).spawn(move || {
+                             let r: InsRes = (|| {
+-                                let b = (*bytes).clone();
+-                                let doc = p.load_pdf_from_byte_vec(b.clone(), None).map_err(|e| format!("{e:?}"))?;
++                                let doc = p.load_pdf_from_byte_vec((*bytes).clone(), None).map_err(|e| format!("{e:?}"))?;
+                                 let mut sizes = vec![];
+                                 for i in 0..doc.pages().len() {
+                                     sizes.push(doc.pages().get(i).map(|pg| (pg.width().value, pg.height().value)).unwrap_or((595.0, 842.0)));
+                                 }
+                                 if sizes.is_empty() { return Err("no pages".into()); }
+-                                Ok((Arc::new(Src::Bytes(b)), sizes))
++                                Ok((Src::shared(bytes), sizes))
+                             })();
+                             let _ = tx.send(r);
+                         });
+@@ -9971,7 +10036,7 @@
+                 Ok((sizes, path, uid)) => {
+                     del_ext = Some(self.org_ext.len());
+                     for (k, i) in dels.iter().enumerate() { del_idx.insert(*i, k); }
+-                    self.org_ext.push(ExtDoc { uid, src: Arc::new(Src::Bytes(Vec::new())), sizes, tmp: Some(path) });
++                    self.org_ext.push(ExtDoc { uid, src: Src::bytes(Vec::new()), sizes, tmp: Some(path) });
+                 }
+                 Err(e) => { tlog(&format!("deleted-pages temp copy failed: {e}")); }
+             }
+@@ -10010,7 +10075,7 @@
+         if d >= self.docs.len() { return false; }
+         let Ok(p) = self.pdfium.clone() else { return false };
+         let Src::Bytes(b) = &*sn.src;
+-        let Ok(pdf) = p.load_pdf_from_byte_vec(b.clone(), None) else { return false };
++        let Ok(pdf) = p.load_pdf_from_byte_vec((**b).clone(), None) else { return false };
+         let doc = &mut self.docs[d];
+         doc.org_ops = sn.id;
+         doc.ink = sn.ink;
+@@ -10060,7 +10125,7 @@
+         for x in self.org_ext.iter_mut() {
+             if let Some(p) = &x.tmp {
+                 let Src::Bytes(b) = &*x.src;
+-                if b.is_empty() { if let Ok(v) = std::fs::read(p) { x.src = Arc::new(Src::Bytes(v)); } }
++                if b.is_empty() { if let Ok(v) = std::fs::read(p) { x.src = Src::bytes(v); } }
+             }
+         }
+     }
+@@ -10070,7 +10135,7 @@
+         for x in self.org_ext.iter_mut() {
+             if x.tmp.is_some() {
+                 let Src::Bytes(b) = &*x.src;
+-                if !b.is_empty() { x.src = Arc::new(Src::Bytes(Vec::new())); }
++                if !b.is_empty() { x.src = Src::bytes(Vec::new()); }
+             }
+         }
+     }
+@@ -10130,7 +10195,7 @@
+         doc.org_seq += 1;
+         doc.org_ops = doc.org_seq;
+         doc.uid = next_uid();
+-        doc.src = Arc::new(Src::Bytes(bytes));
++        doc.src = Src::bytes(bytes);
+         doc.pdf = nd;
+         doc.sizes = sizes;
+         doc.current = 0;
+@@ -10711,6 +10776,9 @@
+                 page_focus: false,
+                 set_tab: 0,
+                 set_opts: [false, false, true, false, true],
++                print_annots: false,
++                print_ui: 0,
++                print_keep: None,
+                 set_tog: [true, false, true],
+                 author: String::new(),
+                 covers: HashMap::new(),
+@@ -12030,6 +12098,30 @@
+         }
+     }
+ 
++    /// The pages as they should reach paper: the tab's own document, or — when «طباعة التعليقات والتظليل» is on — a
++    /// copy with every comment, highlight, pen stroke, signature and stamp written into it, so they land where they
++    /// sit on screen at whatever scale the paper is drawn at, and the preview shows what prints. The copy is kept in
++    /// `print_keep` for as long as the print window can still read it.
++    fn print_pick_doc(&mut self, d: usize) {
++        self.print_keep = None;
++        if !self.print_annots {
++            return;
++        }
++        for k in self.docs[d].stickers.iter().map(|p| p.idx).collect::<Vec<_>>() { let _ = self.emoji_px(k); }
++        pdfinc::set_author(&self.author);
++        let (anns, _) = self.build_anns(d);
++        if anns.iter().all(|(_, v)| v.is_empty()) {
++            return;
++        }
++        let Ok(base) = self.docs[d].pdf.save_to_bytes() else { return };
++        let Ok(pdf) = pdfinc::Pdf::open(base) else { return };
++        let Ok(bytes) = pdfinc::apply(&pdf, &anns, true) else { return };
++        let Ok(p) = self.pdfium else { return };
++        if let Ok(doc) = p.load_pdf_from_byte_vec(bytes, None) {
++            self.print_keep = Some(doc);
++        }
++    }
++
+     /// Ctrl+P: hands printing to the Windows dialog, which owns printer, copies, page range,
+     /// orientation and the driver's own options. We only render the pages and give them over.
+     fn print_now(&mut self) {
+@@ -12044,15 +12136,17 @@
+             self.status = "A print job is already open".to_string();
+             return;
+         }
++        self.print_pick_doc(d);
+         // The modern dialog first: it draws the pages itself, so the preview follows the paper and
+         // the orientation she picks. If any step of it fails before the dialog is up, the older
+         // dialog below takes over and printing still works.
+         // It runs on its own thread and never blocks this one; the status line speaks when the
+         // dialog actually asks for the document.
+-        if print_modern::modern_dialog(&self.docs[d].pdf, self.hwnd, total, print::DPI_TEXT).is_ok() {
++        let doc = match &self.print_keep { Some(p) => p, None => &self.docs[d].pdf };
++        if self.print_ui == 0 && print_modern::modern_dialog(doc, self.hwnd, total, print::DPI_TEXT).is_ok() {
+             return;
+         }
+-        match print::print_dialog(&self.docs[d].pdf, self.hwnd, total, print::DPI_TEXT) {
++        match print::print_dialog(doc, self.hwnd, total, print::DPI_TEXT) {
+             Ok(print::Printed::Cancelled) => {}
+             Ok(print::Printed::Sent) => self.status = "Sent to the printer".to_string(),
+             Err(e) => self.status = e,
+@@ -12068,7 +12162,8 @@
+         }
+         let total = self.docs[d].sizes.len().max(1);
+         self.status = "The modern print dialog did not answer. Using the older one.".to_string();
+-        match print::print_dialog(&self.docs[d].pdf, self.hwnd, total, print::DPI_TEXT) {
++        let doc = match &self.print_keep { Some(p) => p, None => &self.docs[d].pdf };
++        match print::print_dialog(doc, self.hwnd, total, print::DPI_TEXT) {
+             Ok(print::Printed::Cancelled) => {}
+             Ok(print::Printed::Sent) => self.status = "Sent to the printer".to_string(),
+             Err(e) => self.status = e,
+@@ -12083,7 +12178,9 @@
+         let total = self.docs[d].sizes.len().max(1);
+         let (w, h) = self.docs[d].sizes.first().copied().unwrap_or((595.0, 842.0));
+         let job = print::PrintJob { printer: String::new(), from: 0, to: total - 1, copies: 1, landscape: w > h, dpi: print::DPI_TEXT };
+-        match print::print_doc(&self.docs[d].pdf, &job) {
++        self.print_pick_doc(d);
++        let doc = match &self.print_keep { Some(p) => p, None => &self.docs[d].pdf };
++        match print::print_doc(doc, &job) {
+             Ok(()) => self.status = "Sent to the printer".to_string(),
+             Err(e) => self.status = e,
+         }
+diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/src/pdfinc.rs new/src/pdfinc.rs
+--- fixed_tree/src/pdfinc.rs	2026-12-20 01:27:07.000000000 +0100
++++ new/src/pdfinc.rs	2026-12-20 08:05:50.347293518 +0100
+@@ -344,7 +344,9 @@
+ }
+ 
+ pub struct Pdf {
+-    pub data: Vec<u8>,
++    /// The whole file, shared and never copied: the tab, the annotation import and the direction read all hold
++    /// this one buffer.
++    pub data: std::sync::Arc<Vec<u8>>,
+     xref: HashMap<u32, Ent>,
+     pub trailer: Vec<(String, Obj)>,
+     pub last_xref: usize,
+@@ -418,11 +420,13 @@
+ }
+ 
+ impl Pdf {
+-    pub fn open(data: Vec<u8>) -> Result<Pdf, String> {
++    /// A `Vec` is moved into the shared buffer and an `Arc` is used as it is: neither copies the bytes.
++    pub fn open(data: impl Into<std::sync::Arc<Vec<u8>>>) -> Result<Pdf, String> {
++        let data = data.into();
+         let tail_start = data.len().saturating_sub(2048);
+         let tail = &data[tail_start..];
+         let pos = tail.windows(9).rposition(|w| w == b"startxref").ok_or("no startxref")?;
+-        let mut p = P { d: &data, i: tail_start + pos + 9 };
++        let mut p = P { d: &data[..], i: tail_start + pos + 9 };
+         let last_xref = p.tok();
+         let last_xref: usize = std::str::from_utf8(last_xref).ok().and_then(|s| s.parse().ok()).ok_or("bad startxref")?;
+         let mut pdf = Pdf { data: data.clone(), xref: HashMap::new(), trailer: vec![], last_xref, xref_is_stream: false, cache: Default::default(), ostm: Default::default() };
+@@ -433,7 +437,7 @@
+             if !seen.insert(off) || off >= data.len() {
+                 break;
+             }
+-            let mut p = P { d: &data, i: off };
++            let mut p = P { d: &data[..], i: off };
+             p.ws();
+             let tr: Obj;
+             if data[p.i..].starts_with(b"xref") {
+@@ -711,7 +715,7 @@
+         self.objs.push((n, b));
+     }
+     pub fn finish(mut self) -> Vec<u8> {
+-        let mut out = self.pdf.data.clone();
++        let mut out = (*self.pdf.data).clone();
+         if out.last() != Some(&10) {
+             out.push(10);
+         }
+@@ -1401,7 +1405,7 @@
+         inc.set(*pnum, &Obj::Dict(nd));
+     }
+     if inc.objs.is_empty() {
+-        return Ok(pdf.data.clone());
++        return Ok((*pdf.data).clone());
+     }
+     Ok(inc.finish())
+ }
+@@ -1632,7 +1636,7 @@
+ 
+     #[test]
+     fn an_object_stream_that_sits_inside_itself_is_refused() {
+-        let mut p = Pdf { data: vec![], xref: HashMap::new(), trailer: vec![], last_xref: 0, xref_is_stream: false, cache: Default::default(), ostm: Default::default() };
++        let mut p = Pdf { data: Default::default(), xref: HashMap::new(), trailer: vec![], last_xref: 0, xref_is_stream: false, cache: Default::default(), ostm: Default::default() };
+         p.xref.insert(5, Ent::InStm(5, 0));
+         assert!(p.get(5).is_none());
+         p.xref.insert(6, Ent::InStm(7, 0));
+diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/src/print.rs new/src/print.rs
+--- fixed_tree/src/print.rs	2026-12-20 02:07:22.000000000 +0100
++++ new/src/print.rs	2026-12-20 09:06:17.996973620 +0100
+@@ -501,13 +501,13 @@
+     fn GetProcAddress(lib: isize, name: *const u8) -> *const core::ffi::c_void;
+ }
+ 
+-/// One line, written and closed at once, beside the exe when that folder is writable.
++/// One line, written and closed at once, in the app's own folder: a distributed build must not write beside the exe.
+ #[cfg(windows)]
+ fn probe_log(line: &str) {
+     use std::io::Write;
+     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+     let text = format!("t={} {}\n", secs, line);
+-    let near = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())).map(|d| d.join("ypdf-modern-probe.txt"));
++    let near = Some(crate::app_dir().join("ypdf-modern-probe.txt"));
+     for p in near.into_iter().chain(std::iter::once(std::env::temp_dir().join("ypdf-modern-probe.txt"))) {
+         if std::fs::OpenOptions::new().create(true).append(true).open(&p).and_then(|mut f| f.write_all(text.as_bytes())).is_ok() {
+             return;
+diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/src/print_modern.rs new/src/print_modern.rs
+--- fixed_tree/src/print_modern.rs	2026-12-20 02:07:22.000000000 +0100
++++ new/src/print_modern.rs	2026-12-20 09:06:17.997656112 +0100
+@@ -98,7 +98,10 @@
+ 
+     // A page is never rendered wider than this, whatever the printer resolution says. Beyond it the
+     // gain is invisible and the bitmap gets big.
++    /// Preview pages: enough for the dialog's pane, cheap to redraw while the settings are changed.
+     const MAX_PAGE_PX: u32 = 1400;
++    /// Real printed pages: 3600 px across A4 is about 300 dpi, where small Arabic text and its marks stay solid.
++    const MAX_PRINT_PX: u32 = 3600;
+ 
+     // set the moment the print stack first calls into our object: that is the proof the dialog is
+     // really using us, and it is what the watchdog waits for.
+@@ -140,11 +143,10 @@
+         }
+     }
+ 
+-    /// One line per step of the modern path, beside the exe. Never shown in the window.
++    /// One line per step of the modern path, in the app's own folder (never beside the exe, never in the window).
+     pub(crate) fn plog(line: &str) {
+         use std::io::Write;
+-        let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf())) else { return };
+-        let path = dir.join("ypdf-print-modern.txt");
++        let path = crate::app_dir().join("ypdf-print-modern.txt");
+         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+             let _ = writeln!(f, "[{:?}] {}", std::thread::current().id(), line);
+         }
+@@ -154,8 +156,7 @@
+     /// and is only cut when it gets big.
+     pub(crate) fn plog_reset() {
+         use std::io::Write;
+-        let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf())) else { return };
+-        let path = dir.join("ypdf-print-modern.txt");
++        let path = crate::app_dir().join("ypdf-print-modern.txt");
+         let big = std::fs::metadata(&path).map(|m| m.len() > 512 * 1024).unwrap_or(false);
+         if big {
+             if let Ok(mut f) = std::fs::File::create(path) {
+@@ -670,12 +671,12 @@
+     }
+ 
+     /// The page as pixels, rendered at whatever resolution gives about `want_w` pixels across.
+-    fn page_pixels(pdf: &PdfDocument<'static>, page: usize, want_w: u32) -> Option<(u32, u32, Vec<u8>)> {
++    fn page_pixels(pdf: &PdfDocument<'static>, page: usize, want_w: u32, cap: u32) -> Option<(u32, u32, Vec<u8>)> {
+         let w_pt = {
+             let p = pdf.pages().get(page as i32).ok()?;
+             p.width().value.max(1.0)
+         };
+-        let want = want_w.clamp(16, MAX_PAGE_PX);
++        let want = want_w.clamp(16, cap);
+         let dpi = ((want as f32 * 72.0 / w_pt).round() as u32).clamp(24, 1200);
+         render_page_bgra(pdf, page, dpi)
+     }
+@@ -854,7 +855,7 @@
+         let job = job.clamp(1, total);
+         let page = (job - 1) as usize;
+         let pdf = &*o.state.pdf;
+-        let (sw, sh, px) = page_pixels(pdf, page, dw).ok_or_else(|| windows::core::Error::from(E_FAIL))?;
++        let (sw, sh, px) = page_pixels(pdf, page, dw, MAX_PAGE_PX).ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+         let img = scaled_topdown(&px, sw, sh, dw, dh);
+         let (dev, ctx) = gpu_both(o)?;
+         // DrawPage takes a surface it renders itself: a plain shader resource is not enough, the
+@@ -945,8 +946,8 @@
+             if pages.len() > 150 {
+                 want_w = want_w.min(1000);
+             }
+-            let (sw, sh, px) = page_pixels(pdf, page, want_w).ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+-            let dw = want_w.clamp(16, MAX_PAGE_PX);
++            let (sw, sh, px) = page_pixels(pdf, page, want_w, MAX_PRINT_PX).ok_or_else(|| windows::core::Error::from(E_FAIL))?;
++            let dw = want_w.clamp(16, MAX_PRINT_PX);
+             let dh = (((dw as f32) * ph / pw).round() as u32).max(16);
+             let img = scaled_topdown(&px, sw, sh, dw, dh);
+             let bmp_props = D2D1_BITMAP_PROPERTIES1 {
+diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/src/tests.rs new/src/tests.rs
+--- fixed_tree/src/tests.rs	2026-12-20 08:05:54.460615292 +0100
++++ new/src/tests.rs	2026-12-20 08:05:54.460615292 +0100
+@@ -1332,13 +1332,13 @@
+         assert_eq!(sizes.len(), 2);
+         for (s, e) in sizes.iter().zip(expect.iter()) { assert!((s.0 - e.0).abs() < 1.0 && (s.1 - e.1).abs() < 1.0, "{mode} {s:?} {e:?}"); }
+         let Src::Bytes(bytes) = &*src;
+-        let doc = p.load_pdf_from_byte_slice(bytes, None).unwrap();
++        let doc = p.load_pdf_from_byte_slice(&bytes[..], None).unwrap();
+         assert_eq!(doc.pages().len(), 2);
+     }
+     let (src, sizes) = build_blank_pdf(p, 300.0, 400.0, [247, 239, 220]).unwrap();
+     assert_eq!(sizes, vec![(300.0, 400.0)]);
+     let Src::Bytes(bytes) = &*src;
+-    assert_eq!(p.load_pdf_from_byte_slice(bytes, None).unwrap().pages().len(), 1);
++    assert_eq!(p.load_pdf_from_byte_slice(&bytes[..], None).unwrap().pages().len(), 1);
+ }
+ 
+ #[test]
+@@ -1566,8 +1566,8 @@
+     let n = bytes.len();
+     let arc = std::sync::Arc::new(bytes);
+     let (_, u) = measure(|| {
+-        let _ = super::disk_annots(&arc[..]);
+-        let _ = pdfinc::Pdf::open((*arc).clone()).map(|p| pdfinc::read_direction(&p));
++        let _ = super::disk_annots(&arc);
++        let _ = pdfinc::Pdf::open(arc.clone()).map(|p| pdfinc::read_direction(&p));
+     });
+     eprintln!("MEASURE parser-open file={} allocated={} peak={}", mb(n), mb(u.allocated), mb(u.peak));
+     assert!(u.allocated < n, "the parser path copied the file: {} for a {} file", mb(u.allocated), mb(n));
+@@ -1594,7 +1594,7 @@
+     let Ok(bytes) = std::fs::read(BIG_PDF) else { eprintln!("MEASURE render-doc: no fixture"); return };
+     let n = bytes.len();
+     let arc = std::sync::Arc::new(bytes);
+-    let (d, u) = measure(|| p.load_pdf_from_byte_vec((*arc).clone(), None).ok());
++    let (d, u) = measure(|| super::SharedDoc::load(p, &arc));
+     eprintln!("MEASURE render-doc file={} allocated={} peak={} loaded={}", mb(n), mb(u.allocated), mb(u.peak), d.is_some());
+     assert!(u.allocated < n / 2, "the render document copied the file: {} for a {} file", mb(u.allocated), mb(n));
+     drop(d);

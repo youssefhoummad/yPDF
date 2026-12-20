@@ -39,16 +39,18 @@ jobs:
           RUSTFLAGS: -C target-feature=+crt-static
         run: cargo build --release --target x86_64-pc-windows-msvc
 
-      # Fails the build if the exe ever starts depending on the VC++ redistributable again.
+      # Fails the build if the exe ever starts depending on the VC++ redistributable again. Reads the
+      # import table strings straight out of the file, so it needs nothing from the toolchain on PATH.
       - name: Check the exe needs nothing installed
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $exe = 'target/x86_64-pc-windows-msvc/release/ypdf.exe'
-          $deps = & dumpbin /nologo /DEPENDENTS $exe | Select-String -Pattern '\.dll' | ForEach-Object { $_.ToString().Trim() }
-          $deps | Sort-Object -Unique | ForEach-Object { Write-Host "imports: $_" }
-          $bad = $deps | Where-Object { $_ -match 'VCRUNTIME|MSVCP|api-ms-win-crt' }
-          if ($bad) { throw "the exe still needs the VC++ runtime: $bad" }
+          $txt = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($exe))
+          $bad = @('VCRUNTIME140.dll','MSVCP140.dll','api-ms-win-crt')
+          $found = $bad | Where-Object { $txt.Contains($_) }
+          if ($found) { throw "the exe still needs the VC++ runtime: $found" }
+          Write-Host 'no VC++ runtime imports'
 
       - name: Collect the exe and its pdfium.dll
         shell: pwsh

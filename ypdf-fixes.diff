@@ -1,0 +1,595 @@
+diff --git a/src/aredit.rs b/src/aredit.rs
+index 7f9190b..ebc5e8c 100644
+--- a/src/aredit.rs
++++ b/src/aredit.rs
+@@ -44,7 +44,6 @@ impl<'a> Opts<'a> {
+ 
+ pub struct Out {
+     pub response: Response,
+-    pub changed: bool,
+     pub enter: bool,
+ }
+ 
+@@ -541,7 +540,8 @@ pub fn edit(ui: &mut Ui, id: Id, text: &mut String, o: &Opts) -> Out {
+         ctx.request_repaint_after(std::time::Duration::from_millis(250));
+     }
+     ctx.data_mut(|d| d.insert_temp(id, st));
+-    Out { response: resp, changed, enter }
++    let _ = changed;
++    Out { response: resp, enter }
+ }
+ 
+ // Helpers for text drawn elsewhere (the text box tool) that still must use the same layout.
+diff --git a/src/emoji.rs b/src/emoji.rs
+index 6f292ef..f8e4bbd 100644
+--- a/src/emoji.rs
++++ b/src/emoji.rs
+@@ -386,10 +386,13 @@ pub fn render(font: &[u8], cp: u32, px: usize) -> Option<Vec<u8>> {
+ mod tests {
+     #[test]
+     fn dump_grid() {
+-        let font = std::fs::read("/tmp/colr1.ttf").unwrap();
+-        let face = ttf_parser::Face::parse(&font, 0).unwrap();
++        // a debug helper, not a test of the app: it dumps a grid of the emoji font to /tmp and skips
++        // when that font is not there, the way the pdfium tests skip without pdfium
++        let Ok(font) = std::fs::read("/tmp/colr1.ttf") else { return };
++        let Ok(face) = ttf_parser::Face::parse(&font, 0) else { return };
++        let Some(cmap) = face.tables().cmap else { return };
+         let mut cps = vec![];
+-        for t in face.tables().cmap.unwrap().subtables { t.codepoints(|c| cps.push(c)); }
++        for t in cmap.subtables { t.codepoints(|c| cps.push(c)); }
+         cps.sort(); cps.dedup();
+         let (cols, px) = (16usize, 64usize);
+         let rows = (cps.len().min(224) + cols - 1) / cols;
+@@ -408,7 +411,7 @@ mod tests {
+         }
+         let mut out = format!("P6\n{} {}\n255\n", cols * px, rows * px).into_bytes();
+         out.extend(img);
+-        std::fs::write("/tmp/grid.ppm", out).unwrap();
++        let _ = std::fs::write("/tmp/grid.ppm", out);
+         eprintln!("rendered {}/{}", ok, cps.len().min(224));
+     }
+ }
+diff --git a/src/main.rs b/src/main.rs
+index bbe82df..05a8d0f 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1945,7 +1945,10 @@ impl PageText {
+             return String::new();
+         }
+         let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+-        let hi = hi.min(self.chars.len() - 1);
++        // both ends are clamped: an index past the page would otherwise make `hi - lo` wrap and the
++        // allocation below abort
++        let last = self.chars.len() - 1;
++        let (lo, hi) = (lo.min(last), hi.min(last));
+         let mut out: Vec<char> = Vec::with_capacity(hi - lo + 2);
+         let mut last = u16::MAX;
+         for i in lo..=hi {
+@@ -2046,7 +2049,9 @@ fn emit_line(out: &mut PageText, line: &[(usize, [f32; 4], char)], ln: u16, hmed
+         ca.partial_cmp(&cb).unwrap_or(std::cmp::Ordering::Equal)
+     });
+     let rtl_n = seq.iter().filter(|(c, _)| char_class(*c) == 1).count();
+-    let ltr_n = seq.iter().filter(|(c, _)| char_class(*c) == 2).count();
++    // digits are not a direction: "الإيمان 5 أركان" is an Arabic line that happens to hold a number,
++    // and counting the 5 as a Latin letter turned such lines round on pages with many numbers
++    let ltr_n = seq.iter().filter(|(c, _)| char_class(*c) == 2 && !c.is_numeric()).count();
+     let rtl = if rtl_n == 0 { false } else if ltr_n == 0 { true } else { rtl_page };
+     if rtl {
+         seq.reverse();
+@@ -2106,6 +2111,36 @@ fn emit_line(out: &mut PageText, line: &[(usize, [f32; 4], char)], ln: u16, hmed
+     }
+ }
+ 
++/// One line per row of text, top to bottom. A character belongs to the line under construction when
++/// its box centre is within `tol` of the line's anchor. A haraka (and any other mark) never starts a
++/// line and never moves the anchor: it sits above the letter it belongs to, so judging it like a
++/// letter split a vocalised line into a line of marks and a line of letters.
++fn group_lines(items: Vec<(usize, [f32; 4], char)>, tol: f32) -> Vec<Vec<(usize, [f32; 4], char)>> {
++    let mut items = items;
++    items.sort_by(|a, b| a.1[1].partial_cmp(&b.1[1]).unwrap_or(std::cmp::Ordering::Equal));
++    let mut lines: Vec<Vec<(usize, [f32; 4], char)>> = vec![];
++    let mut cur: Vec<(usize, [f32; 4], char)> = vec![];
++    let mut cy = f32::MIN;
++    for it in items {
++        let c = (it.1[1] + it.1[3]) * 0.5;
++        let mark = arabic::is_mark(it.2);
++        if !cur.is_empty() && !mark && cy != f32::MIN && (c - cy).abs() > tol {
++            lines.push(std::mem::take(&mut cur));
++            cur.push(it);
++            cy = c;
++        } else {
++            if cur.is_empty() && !mark {
++                cy = c;
++            }
++            cur.push(it);
++        }
++    }
++    if !cur.is_empty() {
++        lines.push(cur);
++    }
++    lines
++}
++
+ /// A page in reading order, ready to be selected and copied.
+ fn page_text_order(page: &PdfPage) -> PageText {
+     let mut out = PageText::default();
+@@ -2134,26 +2169,7 @@ fn page_text_order(page: &PdfPage) -> PageText {
+     hs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+     let hmed = hs.get(hs.len() / 2).copied().unwrap_or(0.02).max(0.002);
+     let tol = (hmed * 0.4).max(0.004);
+-    items.sort_by(|a, b| a.1[1].partial_cmp(&b.1[1]).unwrap_or(std::cmp::Ordering::Equal));
+-    let mut lines: Vec<Vec<(usize, [f32; 4], char)>> = vec![];
+-    let mut cur: Vec<(usize, [f32; 4], char)> = vec![];
+-    let mut cy = f32::MIN;
+-    for it in items {
+-        let c = (it.1[1] + it.1[3]) * 0.5;
+-        if !cur.is_empty() && (c - cy).abs() > tol {
+-            lines.push(std::mem::take(&mut cur));
+-            cur.push(it);
+-            cy = c;
+-        } else {
+-            if cur.is_empty() {
+-                cy = c;
+-            }
+-            cur.push(it);
+-        }
+-    }
+-    if !cur.is_empty() {
+-        lines.push(cur);
+-    }
++    let lines = group_lines(items, tol);
+     // an Arabic page reads from the right, which decides the lines that mix Arabic with Latin
+     let mut ar = 0usize;
+     let mut la = 0usize;
+@@ -2161,7 +2177,7 @@ fn page_text_order(page: &PdfPage) -> PageText {
+         for (_, _, c) in line.iter() {
+             match char_class(*c) {
+                 1 => ar += 1,
+-                2 => la += 1,
++                2 if !c.is_numeric() => la += 1,
+                 _ => {}
+             }
+         }
+@@ -2680,6 +2696,11 @@ struct App {
+     inflight: Option<Inflight>,
+     results: Option<mpsc::Receiver<Res>>,
+     wanted: Vec<Job>,
++    /// Files waiting to be read, whether a worker is reading one now, and the pipe it answers on.
++    open_q: std::collections::VecDeque<PathBuf>,
++    open_busy: bool,
++    open_tx: mpsc::Sender<Result<(Doc, u64), (PathBuf, String)>>,
++    open_rx: mpsc::Receiver<Result<(Doc, u64), (PathBuf, String)>>,
+     thumbs: HashMap<(usize, usize), egui::TextureHandle>,
+     tool: Tool,
+     popup: bool,
+@@ -3221,107 +3242,153 @@ fn hl_bbox(list: &[Ink], lw: usize, lh: usize, zb: f32) -> Option<(usize, usize,
+     Some((x0, y0, x1 - x0, y1 - y0))
+ }
+ 
++/// Everything a newly opened file needs, built off the UI thread: the bytes are read once and shared
++/// by pdfium, the annotation import and the tab.
++fn build_doc(p: &'static Pdfium, path: PathBuf, dir: Option<bool>) -> Result<(Doc, u64), (PathBuf, String)> {
++    // the file is read from disk once; pdfium, the annotation import and the tab all use these bytes
++    let file_bytes = match std::fs::read(&path) {
++        Ok(b) => b,
++        Err(e) => return Err((path, format!("{e:?}"))),
++    };
++    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
++    let pdf = match p.load_pdf_from_byte_vec(file_bytes.clone(), None) {
++        Ok(pdf) => pdf,
++        Err(e) => return Err((path, format!("{e:?}"))),
++    };
++    let n = pdf.pages().len() as usize;
++    if let Ok(mut g) = EMOJI_IMP.lock() { g.clear(); }
++    let (imp_notes, imp_ink, imp_extras, imp_marks, imp_cnt) = import_annots(&pdf, &disk_annots(&file_bytes));
++    let has_text = doc_has_text(&pdf);
++    let imp_stk: Vec<Placed> = EMOJI_IMP.lock().map(|g| g.iter().map(|(pg, pos, rot, sc, k)| Placed { rot: *rot, scale: *sc, page: *pg, pos: *pos, idx: *k }).collect()).unwrap_or_default();
++    let src_bytes: Vec<u8> = if imp_cnt.iter().sum::<usize>() > 0 { pdf.save_to_bytes().unwrap_or_else(|_| file_bytes.clone()) } else { file_bytes };
++    let mut fc: Vec<(usize, String)> = vec![];
++    for pi in 0..n {
++        if let Ok(pg) = pdf.pages().get(pi as i32) {
++            for a in pg.annotations().iter() {
++                if let Some(c) = a.contents() {
++                    if !c.trim().is_empty() && fc.len() < 500 {
++                        fc.push((pi, c));
++                    }
++                }
++            }
++        }
++    }
++    let mut sizes = Vec::with_capacity(n);
++    for i in 0..n {
++        let s = pdf
++            .pages()
++            .get(i as i32)
++            .map(|pg| (pg.width().value, pg.height().value))
++            .unwrap_or((595.0, 842.0));
++        sizes.push(s);
++    }
++    let title = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
++    let saved_sig = final_sig(content_sig(&imp_ink, &imp_marks, &imp_extras, &imp_stk, &imp_notes, &fc), &None, 0);
++    let pdf_dir = pdfinc::Pdf::open(src_bytes.clone()).ok().and_then(|p| pdfinc::read_direction(&p));
++    let dir = pdf_dir.or(dir);
++    let doc = Doc {
++        path: path.clone(),
++        dir,
++        dir_asked: false,
++        zoom_init: false,
++        notes: imp_notes,
++        stickers: imp_stk,
++        extras: imp_extras,
++        file_comments: fc,
++        title,
++        pdf,
++        uid: next_uid(),
++        src: Arc::new(Src::Bytes(src_bytes)),
++        sizes,
++        ink: imp_ink,
++        marks: imp_marks,
++        mark_undo: vec![],
++        mark_redo: vec![],
++        has_text,
++        redo: vec![],
++        ex_undo: vec![],
++        ex_redo: vec![],
++        last_op: 0,
++        saved_sig,
++        org_ops: 0,
++        org_written: 0,
++        pend: false,
++        org_seq: 0,
++        org_undo: vec![],
++        org_redo: vec![],
++        info: None,
++        scroll: 0.0,
++        jump: None,
++        jump_y: None,
++        outline: vec![],
++        outline_done: false,
++        links: HashMap::new(),
++        current: 0,
++    };
++    Ok((doc, size))
++}
++
+ impl App {
++    /// Queues a file to be opened. The read, the pdfium load and the annotation import run on a
++    /// worker thread, so a big file no longer freezes the window; one file is read at a time and the
++    /// queue keeps the tabs in the order they were asked for (restoring a session, dropping several
++    /// files at once).
+     fn open(&mut self, path: PathBuf) {
++        self.open_q.push_back(path);
++        self.pump_open();
++    }
++
++    /// Starts the next queued file on a worker thread, if none is being read.
++    fn pump_open(&mut self) {
++        if self.open_busy {
++            return;
++        }
++        let Some(path) = self.open_q.pop_front() else { return };
+         let Ok(p) = self.pdfium.clone() else { return };
+-        // the file is read from disk once; pdfium, the annotation import and the tab all use these bytes
+-        let file_bytes = match std::fs::read(&path) {
+-            Ok(b) => b,
+-            Err(e) => { self.error = Some(tr(open_fail_msg(&path, &format!("{e:?}")))); return; }
+-        };
+-        match p.load_pdf_from_byte_vec(file_bytes.clone(), None) {
+-            Ok(pdf) => {
+-                let n = pdf.pages().len() as usize;
+-                if let Ok(mut g) = EMOJI_IMP.lock() { g.clear(); }
+-                let (imp_notes, imp_ink, imp_extras, imp_marks, imp_cnt) = import_annots(&pdf, &disk_annots(&file_bytes));
+-                let has_text = doc_has_text(&pdf);
+-                let imp_stk: Vec<Placed> = EMOJI_IMP.lock().map(|g| g.iter().map(|(pg, pos, rot, sc, k)| Placed { rot: *rot, scale: *sc, page: *pg, pos: *pos, idx: *k }).collect()).unwrap_or_default();
+-                let src_bytes: Vec<u8> = if imp_cnt.iter().sum::<usize>() > 0 { pdf.save_to_bytes().unwrap_or_else(|_| file_bytes.clone()) } else { file_bytes };
+-                let mut fc: Vec<(usize, String)> = vec![];
+-                for pi in 0..n {
+-                    if let Ok(pg) = pdf.pages().get(pi as i32) {
+-                        for a in pg.annotations().iter() {
+-                            if let Some(c) = a.contents() {
+-                                if !c.trim().is_empty() && fc.len() < 500 {
+-                                    fc.push((pi, c));
+-                                }
+-                            }
+-                        }
++        let key = path.to_string_lossy().to_string();
++        let dir = self.doc_dirs.iter().find(|(q, _)| *q == key).map(|(_, r)| *r);
++        self.open_busy = true;
++        let tx = self.open_tx.clone();
++        let _ = std::thread::Builder::new().name("open".into()).stack_size(8 << 20).spawn(move || {
++            // a panic on a damaged file must not leave the queue waiting for an answer that never
++            // comes: the error comes back the same way a failed read does
++            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build_doc(p, path.clone(), dir)))
++                .unwrap_or_else(|_| Err((path, "the file could not be read".to_string())));
++            let _ = tx.send(r);
++        });
++    }
++
++    /// Puts any file the worker has finished on screen, and asks for the next frame while one is
++    /// still being read.
++    fn poll_open(&mut self, ctx: &egui::Context) {
++        while let Ok(r) = self.open_rx.try_recv() {
++            self.open_busy = false;
++            match r {
++                Ok((doc, size)) => {
++                    let n = doc.sizes.len();
++                    let path = doc.path.clone();
++                    self.docs.push(doc);
++                    self.active = Some(self.docs.len() - 1);
++                    self.error = None;
++                    // the comment toolbar follows the setting: open with the document unless it is turned off
++                    self.annot_hidden = !self.annot_open;
++                    let starred = self.recents.iter().find(|r| r.path == path).map_or(false, |r| r.starred);
++                    let page = self.recents.iter().find(|r| r.path == path).map_or(0, |r| r.page);
++                    self.recents.retain(|r| r.path != path);
++                    self.recents.insert(0, Recent { path: path.clone(), starred, page, total: n, size });
++                    self.recents.truncate(40);
++                    save_recents(&self.recents);
++                    if page > 0 && page < n {
++                        let last = self.docs.len() - 1;
++                        self.docs[last].jump = Some(page);
+                     }
+                 }
+-                let mut sizes = Vec::with_capacity(n);
+-                for i in 0..n {
+-                    let s = pdf
+-                        .pages()
+-                        .get(i as i32)
+-                        .map(|pg| (pg.width().value, pg.height().value))
+-                        .unwrap_or((595.0, 842.0));
+-                    sizes.push(s);
+-                }
+-                let title = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+-                let saved_sig = final_sig(content_sig(&imp_ink, &imp_marks, &imp_extras, &imp_stk, &imp_notes, &fc), &None, 0);
+-                let pdf_dir = pdfinc::Pdf::open(src_bytes.clone()).ok().and_then(|p| pdfinc::read_direction(&p));
+-                let key = path.to_string_lossy().to_string();
+-                let dir = pdf_dir.or_else(|| self.doc_dirs.iter().find(|(p, _)| *p == key).map(|(_, r)| *r));
+-                self.docs.push(Doc {
+-                    path: path.clone(),
+-                    dir,
+-                    dir_asked: false,
+-                    zoom_init: false,
+-                    notes: imp_notes,
+-                    stickers: imp_stk,
+-                    extras: imp_extras,
+-                    file_comments: fc,
+-                    title,
+-                    pdf,
+-                    uid: next_uid(),
+-                    src: Arc::new(Src::Bytes(src_bytes)),
+-                    sizes,
+-                    ink: imp_ink,
+-                    marks: imp_marks,
+-                    mark_undo: vec![],
+-                    mark_redo: vec![],
+-                    has_text,
+-                    redo: vec![],
+-                    ex_undo: vec![],
+-                    ex_redo: vec![],
+-                    last_op: 0,
+-                    saved_sig,
+-                    org_ops: 0,
+-                    org_written: 0,
+-                    pend: false,
+-                    org_seq: 0,
+-                    org_undo: vec![],
+-                    org_redo: vec![],
+-                    info: None,
+-                    scroll: 0.0,
+-                    jump: None,
+-                    jump_y: None,
+-                    outline: vec![],
+-                    outline_done: false,
+-                    links: HashMap::new(),
+-                    current: 0,
+-                });
+-                self.active = Some(self.docs.len() - 1);
+-                self.error = None;
+-                // the comment toolbar follows the setting: open with the document unless it is turned off
+-                self.annot_hidden = !self.annot_open;
+-                let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+-                let starred = self.recents.iter().find(|r| r.path == path).map_or(false, |r| r.starred);
+-                let page = self.recents.iter().find(|r| r.path == path).map_or(0, |r| r.page);
+-                self.recents.retain(|r| r.path != path);
+-                self.recents.insert(0, Recent { path: path.clone(), starred, page, total: n, size });
+-                self.recents.truncate(40);
+-                save_recents(&self.recents);
+-                if page > 0 && page < n {
+-                    let last = self.docs.len() - 1;
+-                    self.docs[last].jump = Some(page);
+-                }
+-            }
+-            Err(e) => {
+-                let s = format!("{e:?}");
+-                self.error = Some(tr(open_fail_msg(&path, &s)));
++                Err((path, msg)) => self.error = Some(tr(open_fail_msg(&path, &msg))),
+             }
++            self.pump_open();
++        }
++        if self.open_busy {
++            ctx.request_repaint_after(std::time::Duration::from_millis(60));
+         }
+     }
+ 
+@@ -3712,6 +3779,9 @@ fn wrap_shape(ctx: &egui::Context, text: &str, width: f32, font: &FontId) -> Str
+ }
+ 
+ #[derive(Clone, Copy, PartialEq)]
++// a few icons are drawn and mapped but no panel builds them yet: keeping them costs a warning,
++// deleting them would throw away the artwork and the code point for features that are still planned
++#[allow(dead_code)]
+ enum Icon {
+     Wrench, Chat,
+     Eraser, Trash, Copy, Opacity, Smooth, Hand, Marker, Home, Grid, Search, Page, Bookmark, Bubble, DocBar, Clip, Select, TextSel, HBox, TextT, Pencil, Rect, Measure, Face, Stamp, Sign, Underline, Strike,
+@@ -4480,6 +4550,7 @@ impl App {
+         for p in dropped {
+             self.open(p);
+         }
++        self.poll_open(ctx);
+         self.poll_renders(ctx);
+         self.step_search(ctx);
+         let mut close_tab = None;
+@@ -10543,6 +10614,7 @@ fn main() -> eframe::Result<()> {
+             apply_theme(&cc.egui_ctx);
+             { let mut st = (*cc.egui_ctx.style()).clone(); st.spacing.item_spacing = Vec2::new(8.0, 8.0); st.spacing.button_padding = Vec2::new(12.0, 5.0); st.spacing.slider_width = 160.0; st.spacing.interact_size.y = 32.0; st.spacing.combo_height = 320.0; st.interaction.selectable_labels = false; cc.egui_ctx.set_style(st); }
+             let pdf_lib = pdfium();
++            let (open_tx, open_rx) = mpsc::channel();
+             let (queue, inflight, results) = match &pdf_lib { Ok(p) => { let (a, f, b) = spawn_worker(p, cc.egui_ctx.clone()); (Some(a), Some(f), Some(b)) } Err(_) => (None, None, None) };
+             let mut app = App {
+                 pdfium: pdf_lib,
+@@ -10556,6 +10628,10 @@ fn main() -> eframe::Result<()> {
+                 inflight,
+                 results,
+                 wanted: vec![],
++                open_q: std::collections::VecDeque::new(),
++                open_busy: false,
++                open_tx: open_tx.clone(),
++                open_rx,
+                 thumbs: HashMap::new(),
+                 tool: Tool::Select,
+                 popup: false,
+@@ -12027,6 +12103,8 @@ impl App {
+ }
+ 
+ /// New path for renaming `path` to `text` (extension kept, same folder), or None when the name is not usable.
++/// The rename itself is not wired up in the window yet; its rules are covered by the tests.
++#[cfg(test)]
+ fn rename_target(path: &std::path::Path, text: &str) -> Option<PathBuf> {
+     let t = text.trim();
+     if t.is_empty() || t.ends_with('.') || t.chars().any(|c| "\\/:*?\"<>|".contains(c) || c.is_control()) { return None; }
+diff --git a/src/print.rs b/src/print.rs
+index eed94bf..63b0162 100644
+--- a/src/print.rs
++++ b/src/print.rs
+@@ -69,14 +69,6 @@ pub fn render_page_bgra(pdf: &PdfDocument<'static>, page: usize, dpi: u32) -> Op
+     Some((w, h, out))
+ }
+ 
+-/// Pixel size of a page at a resolution: points -> pixels.
+-pub fn px_size(w_pt: f32, h_pt: f32, dpi: u32) -> (u32, u32) {
+-    (
+-        ((w_pt * dpi as f32 / 72.0).round() as u32).max(1),
+-        ((h_pt * dpi as f32 / 72.0).round() as u32).max(1),
+-    )
+-}
+-
+ /// Windows' own dialogs take their words from the thread's UI language. Left alone the thread runs in
+ /// the system default, which came out English; this puts the user's own language in place before any
+ /// common dialog is created. Every thread that can open one calls it.
+diff --git a/src/print_modern.rs b/src/print_modern.rs
+index 53a5d48..5280e27 100644
+--- a/src/print_modern.rs
++++ b/src/print_modern.rs
+@@ -216,6 +216,7 @@ mod win {
+     // ---------------------------------------------------------------- the document source object
+ 
+     #[repr(C)]
++    #[allow(non_snake_case)] // the field names are the COM method names Windows calls
+     struct InspectableVtbl {
+         QueryInterface: unsafe extern "system" fn(*mut core::ffi::c_void, *const GUID, *mut *mut core::ffi::c_void) -> HRESULT,
+         AddRef: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+@@ -230,6 +231,7 @@ mod win {
+     /// their methods start at slot 3. Putting the three IInspectable slots in front moves every method
+     /// three slots late, and Windows then calls GetIids where GetPreviewPageCollection should be.
+     #[repr(C)]
++    #[allow(non_snake_case)]
+     struct UnknownVtbl {
+         QueryInterface: unsafe extern "system" fn(*mut core::ffi::c_void, *const GUID, *mut *mut core::ffi::c_void) -> HRESULT,
+         AddRef: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+@@ -237,6 +239,7 @@ mod win {
+     }
+ 
+     #[repr(C)]
++    #[allow(non_snake_case)]
+     struct PagesVtbl {
+         base: UnknownVtbl,
+         GetPreviewPageCollection:
+@@ -245,6 +248,7 @@ mod win {
+     }
+ 
+     #[repr(C)]
++    #[allow(non_snake_case)]
+     struct PreviewVtbl {
+         base: UnknownVtbl,
+         Paginate: unsafe extern "system" fn(*mut core::ffi::c_void, u32, *mut core::ffi::c_void) -> HRESULT,
+diff --git a/src/tests.rs b/src/tests.rs
+index 8870335..c2a9bc2 100644
+--- a/src/tests.rs
++++ b/src/tests.rs
+@@ -1331,13 +1331,13 @@ fn insert_images_and_blank_build_pages() {
+         let (src, sizes) = build_images_pdf(p, &[a.clone(), b.clone()], mode, 1, 210.0, 297.0).unwrap();
+         assert_eq!(sizes.len(), 2);
+         for (s, e) in sizes.iter().zip(expect.iter()) { assert!((s.0 - e.0).abs() < 1.0 && (s.1 - e.1).abs() < 1.0, "{mode} {s:?} {e:?}"); }
+-        let Src::Bytes(bytes) = &*src else { panic!() };
++        let Src::Bytes(bytes) = &*src;
+         let doc = p.load_pdf_from_byte_slice(bytes, None).unwrap();
+         assert_eq!(doc.pages().len(), 2);
+     }
+     let (src, sizes) = build_blank_pdf(p, 300.0, 400.0, [247, 239, 220]).unwrap();
+     assert_eq!(sizes, vec![(300.0, 400.0)]);
+-    let Src::Bytes(bytes) = &*src else { panic!() };
++    let Src::Bytes(bytes) = &*src;
+     assert_eq!(p.load_pdf_from_byte_slice(bytes, None).unwrap().pages().len(), 1);
+ }
+ 
+@@ -1436,3 +1436,59 @@ fn print_range_is_clamped_to_the_document() {
+     assert_eq!(print::clamp_range(50, 60, 10), (9, 9));
+     assert_eq!(print::clamp_range(1, 1, 1), (0, 0));
+ }
++
++// ---------------------------------------------------------------- Arabic copy, without a PDF
++// These call the reading-order code directly with the geometry a PDF's text layer reports, so they
++// run everywhere: no pdfium, no fixture file.
++
++/// One line of Arabic as a PDF stores it: character i is drawn `w` to the left of the one before it,
++/// which is the order a right-to-left line is read in.
++fn arabic_line(text: &str, x0: f32, y: f32, w: f32, h: f32) -> Vec<(usize, [f32; 4], char)> {
++    text.chars()
++        .enumerate()
++        .map(|(i, c)| {
++            let x = x0 - i as f32 * w;
++            (i, [x, y, x + w, y + h], c)
++        })
++        .collect()
++}
++
++#[test]
++fn arabic_copy_keeps_its_direction_when_the_page_holds_many_digits() {
++    // A page of Arabic with a table of numbers on it: digits used to count as Latin letters in the
++    // page-wide vote, so a page with more digits than letters sent every mixed line left to right
++    // and the copy came out reversed.
++    let mut pt = PageText::default();
++    emit_line(&mut pt, &arabic_line("الإيمان 5 أركان", 500.0, 100.0, 10.0, 12.0), 0, 12.0, false);
++    assert_eq!(pt.range(0, pt.chars.len() - 1), "الإيمان 5 أركان");
++}
++
++#[test]
++fn arabic_copy_keeps_harakat_on_the_letter_line() {
++    // A vocalised line: each letter carries a fatha drawn above it. The mark's box centre is well
++    // above the letters', so line grouping used to give the marks a line of their own.
++    let base = "السلام";
++    let mut items: Vec<(usize, [f32; 4], char)> = vec![];
++    for (i, c) in base.chars().enumerate() {
++        let x = 500.0 - i as f32 * 10.0;
++        items.push((2 * i, [x, 100.0, x + 10.0, 112.0], c));
++        items.push((2 * i + 1, [x + 2.0, 95.0, x + 8.0, 103.0], '\u{064E}'));
++    }
++    let lines = group_lines(items, 12.0 * 0.4);
++    assert_eq!(lines.len(), 1, "the marks must stay on the letters' line");
++    let mut pt = PageText::default();
++    for (ln, line) in lines.iter().enumerate() {
++        emit_line(&mut pt, line, ln as u16, 12.0, true);
++    }
++    let want: String = base.chars().flat_map(|c| [c, '\u{064E}']).collect();
++    assert_eq!(pt.range(0, pt.chars.len() - 1), want);
++}
++
++#[test]
++fn arabic_copy_keeps_separate_lines_apart() {
++    // Two ordinary lines: the grouping change must not merge them.
++    let mut items = arabic_line("السلام عليكم", 500.0, 100.0, 10.0, 12.0);
++    items.extend(arabic_line("المحاضرة الأولى", 500.0, 130.0, 10.0, 12.0));
++    let lines = group_lines(items, 12.0 * 0.4);
++    assert_eq!(lines.len(), 2);
++}

@@ -1,0 +1,184 @@
+# ypdf 2.0.0 — round three: the file is copied once, not six times
+
+`Cargo.toml` and `Cargo.lock` are untouched. The diff of this round is `ypdf-fixes-3.diff` in this zip.
+It touches three files and each one can be reverted on its own.
+
+## What was wrong
+
+Opening a file allocated six full copies of it and had four of them alive at the same moment. For a 192 MB
+scanned book: 1153 MB allocated, 769 MB peak, 576 MB resident afterwards.
+
+1. `main.rs` `build_doc`: `std::fs::read` — the file itself.
+2. `main.rs` `build_doc`: `load_pdf_from_byte_vec(file_bytes.clone())` — the copy pdfium owns.
+3. `main.rs` `disk_annots`: `Pdf::open(data.to_vec())` — a copy handed to the in-house parser.
+4. `pdfinc.rs` `Pdf::open`: `data.clone()` into `Pdf.data` — the parser copied it again.
+5. `main.rs` `build_doc`: `src_bytes.clone()` for the direction read.
+6. `pdfinc.rs` `Pdf::open`: `data.clone()` again, for the same read.
+
+Plus, per open document, the render thread loaded its own document with `b.clone()`: a third resident copy.
+
+## What changed
+
+- `src/pdfinc.rs`: `Pdf.data` is `Arc<Vec<u8>>`; `open()` takes `impl Into<Arc<Vec<u8>>>`, so a `Vec` is moved in
+  and an `Arc` is reused and neither is copied. The two places that build new output bytes still copy on purpose.
+- `src/main.rs`: `Src::Bytes` holds `Arc<Vec<u8>>` (`Src::bytes` / `Src::shared`); `disk_annots` takes the shared
+  buffer; `build_doc` reads the file once and only pdfium gets a copy; the direction read reuses it. The render
+  thread loads its document with `SharedDoc`, which lets pdfium borrow the tab's buffer
+  (`load_pdf_from_byte_slice`) and keeps the `Arc` next to the document so it outlives it. That is the one `unsafe`
+  in this change, commented at the site.
+- `src/tests.rs`: three measurement tests (`YP_MEASURE=1`, `--test-threads=1`) that report bytes allocated, peak and
+  resident for one call, so the numbers below can be reproduced rather than trusted.
+
+## Measured, same 192 MB scanned-style PDF (20 pages, one 10 MB image each)
+
+| | before | after |
+|---|---|---|
+| whole open: allocated / peak | 1153 MB / 769 MB | 384 MB / 384 MB |
+| parser path (annotation import + direction) | 769 MB / 384 MB | 0 / 0 |
+| render thread's document, per open document | 192 MB | 0 MB |
+| resident after open and first render | 576 MB | 384 MB |
+
+Two copies are the floor: the tab's `Arc` and the buffer pdfium takes by value. `cargo test`: 92 passed, 0 failed.
+
+## Note on building on Linux
+
+`rfd` with `default-features = false` has no backend on Linux; `cargo build` there fails with
+"choose at least one backend". Add `features = ["xdg-portal", "async-std"]` to build and test on Linux. The
+Windows build is unaffected.
+
+# ypdf 2.0.0 — analysis, cleanup and fixes
+
+This is the source she sent (`ypdf-modern-src-69fc9b6b`) plus the changes below.
+`Cargo.toml` and `Cargo.lock` are byte for byte the ones she sent: no dependency was added,
+removed or upgraded, and nothing here touches `build.rs`, `assets/` or `ui/`.
+
+## What was verified, and how
+
+- `cargo check --target x86_64-pc-windows-msvc`: **0 errors, 0 warnings** (was 0 errors, 17 warnings).
+- `cargo test`: **81 passed, 0 failed** (her 78 plus the 3 added here). Reverting only the two Arabic
+  fixes makes two of the three new tests fail, with the strings quoted below; with the fixes in place
+  all three pass. The third test guards the line grouping against over-reach.
+- The tests that need a real PDF still skip themselves when pdfium is absent, as they always did.
+
+Not verified in the environment this was done in:
+
+- **No ypdf.exe was produced.** There is no MSVC linker/SDK and no pdfium there. Build it with the
+  recipe in `BUILD.md`; nothing in this change alters the build.
+- **No window was opened**, so the threading change in §2 is compile-checked and logic-checked, not
+  seen running. It needs a real open on her machine.
+
+## 1. Arabic text selection and copy — two defects fixed
+
+The reading-order rebuild (sorting a line by where the characters sit, then turning it round for
+Arabic and turning Latin and numeric runs back) is **unchanged**: it reproduces the right text for
+both stored orders, and for Latin and digits inside an Arabic line. Two other things were wrong.
+
+### 1a. Digits were voting on the direction of a line
+
+`src/main.rs`, `char_class` / `emit_line` / `page_text_order`. The direction of a line that mixes
+Arabic with something else was decided by counting characters, and **every digit counted as a Latin
+letter**. On a page where digits or Latin outnumber the Arabic letters (a table of numbers, an index,
+a numbered list), the page was declared left-to-right, and from then on every mixed line was read
+left to right, so the Arabic letters came out reversed.
+
+A digit is not a direction. It no longer counts in the vote, and it still reads left to right inside
+an Arabic line.
+
+    before:  "ناكرأ 5 ناميإلا"
+    after:   "الإيمان 5 أركان"
+
+### 1b. A haraka started a line of its own
+
+`src/main.rs`, line grouping in `page_text_order`, now in `group_lines`. A line was built by comparing
+each character's **bounding-box centre** with the first character's, within 0.4 x the median character
+height. A haraka sits above the letter it belongs to, so its centre is a good fraction of a line
+higher: it opened a new line, and the rest of the vocalised line followed it. The copy then had the
+marks on one line and the letters on the next, with a stray line break between them.
+
+A mark now never starts a line and never moves the line's anchor. Everything else about the grouping
+is the same, and a third test proves that two ordinary lines still stay apart.
+
+    before:  two lines — " َ َ َ َ َ َ" then "السلام"
+    after:   one line — "السَّلام", each mark on its own letter
+
+New tests (in `src/tests.rs`, no pdfium and no fixture file needed — they feed the real code the
+geometry a PDF's text layer reports):
+
+- `arabic_copy_keeps_its_direction_when_the_page_holds_many_digits`
+- `arabic_copy_keeps_harakat_on_the_letter_line`
+- `arabic_copy_keeps_separate_lines_apart`
+
+Run just them with `cargo test arabic_copy`.
+
+### Not changed, but worth knowing
+
+A space that is missing from the text layer is inferred from a horizontal gap wider than
+0.45 x the median character height. An Arabic space is narrower than that in some files, so words can
+come out joined. Lowering it risks inventing spaces inside kashida-justified words, so it was left
+alone rather than guessed at. If she sees joined words in a specific PDF, that is the number to look
+at, and the file would settle it.
+
+## 2. Opening a file no longer blocks the window
+
+`src/main.rs`: `App::open` did everything on the UI thread — read the whole file, load it in pdfium,
+import the annotations, walk every page's annotations, measure every page, and parse the file a
+second time with the in-house parser. On a large PDF the window froze for the whole of that.
+
+It is now `open` (queue) + `pump_open` (one worker thread) + `poll_open` (picked up in the frame
+loop) + `build_doc` (the work itself). Behaviour deliberately unchanged:
+
+- one file at a time, in the order asked for, so restored session tabs and a multi-file drop still
+  arrive in the same order;
+- same error message for an unreadable or damaged file;
+- same recents entry (size, starred, last page) and the same jump to the last-read page;
+- same comment-toolbar state on open.
+
+If a damaged file panics the worker, the failure comes back as an open error instead of leaving the
+queue waiting forever. The window asks for a repaint every 60 ms while a file is being read, so the
+document appears as soon as it is ready.
+
+No progress indicator was added: that would be a new UI string and a new translation entry, which is
+a visible change rather than a fix.
+
+## 3. The test that failed on a clean machine
+
+`src/emoji.rs`: `dump_grid` read `/tmp/colr1.ttf` with `.unwrap()` and wrote `/tmp/grid.ppm`. It is a
+debug helper, not a test of the app, and it made `cargo test` fail on any machine without that file.
+It now skips when the font is missing, the way the pdfium tests skip without pdfium.
+
+## 4. Cleanup (no behaviour change)
+
+- `src/print_modern.rs`: `#[allow(non_snake_case)]` on the four COM vtable structs. Those field names
+  are the COM method names Windows calls through the vtable; renaming them would break printing.
+- `src/main.rs`: `rename_target` is only called by a test, so it is `#[cfg(test)]` now.
+- `src/main.rs`: `#[allow(dead_code)]` on `Icon`. Nine variants (`Hand, DocBar, Clip, HBox, PgBrk,
+  PentS, PlusC, Max, Min`) are never built yet, but each has artwork in `assets/` and a code point, so
+  they were kept rather than deleted.
+- `src/print.rs`: removed `px_size`, which nothing called.
+- `src/aredit.rs`: removed `Out.changed`, which was written but never read (callers use
+  `response.changed()`).
+- `src/tests.rs`: two `let ... else { panic!() }` on an irrefutable pattern.
+
+## 5. Found and not changed
+
+- **The fixture-based tests pass silently when their PDFs are absent.** Tests such as
+  `copy_text_reads_arabic_in_reading_order` begin `let Ok(bytes) = std::fs::read("/home/sandbox/run/...")
+  else { return }`, so on a machine without those files they report "ok" without testing anything.
+  That is why "78 tests pass" says nothing about the Arabic copy on a clean checkout. Left as it is
+  because changing it turns green tests red on machines without the fixtures; the three new tests
+  above need no fixture for exactly this reason.
+- **`App::open`'s neighbours.** Saving still runs on the UI thread (`save_as` / `save_std`), as does
+  the page-organizer's final write. Same class of freeze as §2 for a very large file, but it is a
+  bigger job than opening and was out of scope here.
+- **Linux-only warnings.** Built for Linux, `print.rs`, `defapp.rs` and `explorer_path` report 14
+  warnings because they are Windows code. They do not appear in the Windows build, which is the one
+  that ships.
+
+## Files touched
+
+    src/main.rs          Arabic direction, line grouping, range() guard, open off the UI thread
+    src/tests.rs         three Arabic-copy tests, two irrefutable `else` clauses
+    src/emoji.rs         debug test skips without its font
+    src/aredit.rs        unused field removed
+    src/print.rs         unused function removed
+    src/print_modern.rs  allow for the COM vtable names

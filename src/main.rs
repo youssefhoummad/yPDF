@@ -739,9 +739,12 @@ fn tr_inner(s: &str, shaped: bool) -> String {
         "Close this one" => "أغلق الحالي",
         "Clear invalid document history from Recent List when restarting" => "امسح سجل المستندات غير الصالحة من قائمة الأخيرة عند إعادة التشغيل",
         "When this is on, closing the app shuts every tab at once without asking. When it is off, it asks first." => "ملي يكون مفعّل، ملي كتسد التطبيق كيتسد كلشي مرة وحدة بلا ما يسولك. وملي يكون مطفي، كيسول قبل.",
+        "English (English)" => "English (English)",
+        "Arabic (Arabic)" => "العربية (العربية)",
+        "{} pages, {} selected" => "{} صفحة، {} محددة",
         "Printing" => "الطباعة",
         "Print comments and highlights" => "طباعة التعليقات والتظليل",
-        "When this is on, comments, highlights, pen marks, signatures and stamps are printed on the page." => "ملي يكون مفعّل، التعليقات والتظليل وخطوط القلم والتواقيع والأختام كتطبع على الورقة.",
+        "When this is on, comments, highlights, pen marks, signatures and stamps are printed on the page." => "عند تفعيله، تُطبع التعليقات والتظليل وخطوط القلم والتواقيع والأختام على الورقة.",
         "Print window" => "واجهة الطباعة",
         "Modern" => "الحديثة",
         "Classic" => "القديمة",
@@ -874,7 +877,7 @@ fn tr_inner(s: &str, shaped: bool) -> String {
         _ => return s.to_string(),
     };
     let ar: String = ar.chars().filter(|c| !arabic::is_mark(*c)).collect();
-    if shaped { arabic::shape(&ar) } else { ar }
+    if shaped { arabic::shape(&ar) } else { ar } // shape-entry-point
 }
 static NASKH: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/NotoNaskh.ttf"));
 
@@ -3727,7 +3730,7 @@ impl App {
 }
 
 fn sh(s: &str) -> String {
-    arabic::shape(s)
+    arabic::shape(s) // shape-entry-point
 }
 
 /// Greedy word wrap of LOGICAL text; every returned line is logical too and is shaped on its own.
@@ -3755,8 +3758,21 @@ fn wl(ui: &mut egui::Ui, key: &str, size: f32, mk: impl Fn(String) -> egui::Rich
     for l in wrap_logical(ui.ctx(), &tr_inner(key, false), size, avail) { ui.label(mk(sh(&l))); }
 }
 
+/// Translated text that has NOT been shaped yet. The wrapping helper takes only this type, so a string that came
+/// out of `tr()` (already shaped) can not be handed to it and shaped a second time: that is exactly how the Arabic
+/// in the print tab came out reversed, and the compiler now refuses it instead of a reader having to notice.
+struct Logical(String);
+
+impl Logical {
+    /// The translation of a key, unshaped.
+    fn key(k: &str) -> Logical { Logical(tr_inner(k, false)) }
+    /// Text composed at run time from translated parts, unshaped.
+    fn text(s: &str) -> Logical { Logical(s.to_string()) }
+}
+
 /// Like `wl` but for an already composed logical string (translated text with a name inside it).
-fn wl_text(ui: &mut egui::Ui, logical: &str, size: f32, mk: impl Fn(String) -> egui::RichText) {
+fn wl_text(ui: &mut egui::Ui, logical: &Logical, size: f32, mk: impl Fn(String) -> egui::RichText) {
+    let logical = &logical.0;
     if !rtl() { ui.label(mk(logical.to_string())); return; }
     let avail = ui.available_width();
     let wd = ui.ctx().fonts(|f| f.layout_no_wrap(sh(logical), FontId::proportional(size), Color32::WHITE).size().x);
@@ -4507,7 +4523,7 @@ impl App {
         AnimArea::new("dirnotice").anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -20.0)).order(egui::Order::Foreground).show(ctx, |ui| {
             egui::Frame::none().fill(pick3((44, 44, 44), (252, 252, 252), (32, 32, 36))).rounding(Rounding::same(R_M)).stroke(Stroke::new(1.0_f32, c_border())).inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
                 vid(ui, |ui| {
-                    wl_text(ui, &tr_inner("This file does not say its reading direction. Which way do its pages read?", false), 13.5, |t| egui::RichText::new(t).size(13.5).color(c_txt()));
+                    wl_text(ui, &Logical::key("This file does not say its reading direction. Which way do its pages read?"), 13.5, |t| egui::RichText::new(t).size(13.5).color(c_txt()));
                     ui.add_space(8.0);
                     hz(ui, |ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
@@ -4548,7 +4564,7 @@ impl App {
                 vid(ui, |ui| {
                     hz(ui, |ui| {
                         ui.spacing_mut().item_spacing.x = 12.0;
-                        wl_text(ui, &txt, 13.5, |t| egui::RichText::new(t).size(13.5).color(c_txt()));
+                        wl_text(ui, &Logical::text(&txt), 13.5, |t| egui::RichText::new(t).size(13.5).color(c_txt()));
                         if fl_button(ui, &tr("Make default"), true, 130.0).clicked() { act = 1; }
                         if fl_button(ui, &tr("Close"), false, 80.0).clicked() { act = 2; }
                     });
@@ -6652,10 +6668,10 @@ impl App {
                                         }
                                     }
                                     let title = match st { 1 => ft("%s is your default PDF editor"), 2 => ft("%s is not your default PDF editor"), _ => tr_inner("Checking...", false) };
-                                    wl_text(ui, &title, 14.0, |t| egui::RichText::new(t).size(14.0).color(c_txt()));
+                                    wl_text(ui, &Logical::text(&title), 14.0, |t| egui::RichText::new(t).size(14.0).color(c_txt()));
                                 });
                                 ui.add_space(4.0);
-                                wl_text(ui, &if st == 1 { ft("All PDF files on this computer open in %s by default.") } else { ft("Make %s the default app to open PDF files.") }, 12.5, |t| egui::RichText::new(t).size(12.5).color(c_muted()));
+                                wl_text(ui, &Logical::text(&if st == 1 { ft("All PDF files on this computer open in %s by default.") } else { ft("Make %s the default app to open PDF files.") }), 12.5, |t| egui::RichText::new(t).size(12.5).color(c_muted()));
                                 if st == 2 {
                                     ui.add_space(6.0);
                                     if fl_button(ui, &tr("Make default"), true, 150.0).clicked() {
@@ -6663,7 +6679,7 @@ impl App {
                                         self.def_hint = true;
                                     }
                                     if self.def_hint {
-                                        wl_text(ui, &ft("Windows opened Default apps. Choose %s for .pdf there."), 12.0, |t| egui::RichText::new(t).size(12.0).color(c_muted()));
+                                        wl_text(ui, &Logical::text(&ft("Windows opened Default apps. Choose %s for .pdf there.")), 12.0, |t| egui::RichText::new(t).size(12.0).color(c_muted()));
                                     }
                                 }
                                 ui.add_space(6.0);
@@ -6712,8 +6728,8 @@ impl App {
                             head(ui, &tr("Application Language"));
                             panel(ui, &mut |ui| {
                                 let langs = ["English", "Arabic"];
-                                let names_raw = ["English (English)", "العربية (Arabic)"];
-                                let names = [sh(names_raw[0]), sh(names_raw[1])];
+                                let names = [tr("English (English)"), tr("Arabic (Arabic)")];
+
                                 let mut l = lang();
                                 fl_combo(ui, "applang", 120.0, (names[l as usize].clone()).to_string(), |ui| {
                                     for (k, n) in names.iter().enumerate() {
@@ -9546,7 +9562,7 @@ vroot(ui, |ui| {
             let mut all = read_bm();
             if let Some(pos) = add_bm {
                 let pg = self.docs[d].current;
-                let ti = format!("{} {}", if lang() == 1 { "صفحة" } else { "Page" }, pg + 1);
+                let ti = format!("{} {}", tr("Page"), pg + 1);
                 if !all.iter().any(|(k, fp, p, t)| *k == 'a' && *fp == me && *p == pg && *t == ti) {
                     all.push(('a', me.clone(), pg, ti.clone()));
                     let mut base = self.bm_base.clone();
@@ -10268,7 +10284,7 @@ vroot(ui, |ui| {
             }
             x += w + 10.0 * osc;
         }
-        ui.painter().text(Pos2::new(if rtl() { area.min.x + 16.0 } else { area.max.x - 16.0 }, area.min.y + 30.0), ax(Align2::RIGHT_CENTER), if rtl() { sh(&format!("{} صفحة، {} محددة", n, self.org_sel.iter().filter(|b| **b).count())) } else { format!("{} pages, {} selected", n, self.org_sel.iter().filter(|b| **b).count()) }, FontId::proportional(12.0), c_muted());
+        ui.painter().text(Pos2::new(if rtl() { area.min.x + 16.0 } else { area.max.x - 16.0 }, area.min.y + 30.0), ax(Align2::RIGHT_CENTER), if rtl() { sh(&tr_inner("{} pages, {} selected", false).replacen("{}", &n.to_string(), 1).replacen("{}", &self.org_sel.iter().filter(|b| **b).count().to_string(), 1)) } else { format!("{} pages, {} selected", n, self.org_sel.iter().filter(|b| **b).count()) }, FontId::proportional(12.0), c_muted());
         if busy {
             let sp = Rect::from_center_size(Pos2::new(if rtl() { area.min.x + 150.0 } else { area.max.x - 150.0 }, area.min.y + 30.0), Vec2::splat(18.0));
             egui::Spinner::new().size(18.0).color(c_txt()).paint_at(ui, sp);
@@ -12008,7 +12024,7 @@ impl App {
         let btns = [(tr("Save"), true, true), (tr("Don't save"), false, true), (tr("Cancel"), false, true)];
         let msg = format!("{} \"{}\".", tr_inner("You have unsaved changes in", false), name);
         let res = content_dialog(ctx, "unsaved", 440.0, &tr("Do you want to save your work?"), |ui| {
-            wl_text(ui, &msg, 14.0, |t| egui::RichText::new(t).size(14.0).color(c_txt()));
+            wl_text(ui, &Logical::text(&msg), 14.0, |t| egui::RichText::new(t).size(14.0).color(c_txt()));
             if pg_note {
                 ui.add_space(6.0);
                 wl(ui, "Save writes the page changes into the original file.", 12.5, |t| egui::RichText::new(t).size(12.5).color(Color32::from_rgb(230, 150, 60)));
@@ -12204,7 +12220,7 @@ impl App {
         let res = content_dialog(ctx, "save", 480.0, &tr("Save changes"), |ui| {
             if skipped > 0 {
                 ui.add_space(8.0);
-                wl_text(ui, &format!("{} {}", skipped, tr_inner("stickers or stamps are not written in this version.", false)), 14.0, |t| egui::RichText::new(t).size(14.0).color(Color32::from_rgb(230, 150, 60)));
+                wl_text(ui, &Logical::text(&format!("{} {}", skipped, tr_inner("stickers or stamps are not written in this version.", false))), 14.0, |t| egui::RichText::new(t).size(14.0).color(Color32::from_rgb(230, 150, 60)));
             }
             if page_changes {
                 if skipped > 0 { ui.add_space(8.0); }
@@ -12531,7 +12547,7 @@ fn wrapped_lines(ex: &Extra, max_w: f32, face: Option<&rustybuzz::Face>) -> Vec<
 fn wline_disp(ex: &Extra, w: &WrLine) -> String {
     let log = ex.text.split('\n').nth(w.log_line).unwrap_or("");
     let seg: String = log.chars().skip(w.start).take(w.len).collect();
-    arabic::shape(&seg)
+    sh(&seg)
 }
 
 fn ex_same(a: &Extra, b: &Extra) -> bool {

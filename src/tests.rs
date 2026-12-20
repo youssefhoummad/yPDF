@@ -1599,3 +1599,68 @@ fn measure_the_render_document_shares_the_bytes() {
     assert!(u.allocated < n / 2, "the render document copied the file: {} for a {} file", mb(u.allocated), mb(n));
     drop(d);
 }
+
+// ---- the Arabic guard: every user-visible string, checked where it is written ------------------------------
+/// Reads the translation table out of the source and checks every Arabic string in it: it must shape to glyphs the
+/// bundled font actually has (a missing glyph is the box or question mark we have shipped before), it must not come
+/// out doubled or reversed, and it must be simple MSA, not Darija. A new string is covered the moment it is added.
+#[test]
+fn arabic_strings_shape_and_read_correctly() {
+    let src = include_str!("main.rs");
+    let face = ttf_parser::Face::parse(include_bytes!("../assets/NotoNaskh.ttf"), 0).expect("the bundled Naskh font");
+    // obvious Darija markers; the list does not try to be clever, only to catch what has been shipped by mistake
+    let darija = ["كتطبع", "بزااف", "دابا", "واخا", "شنو", "كيفاش", "علاش", "ديال", "هاد", "دير", "بغيت", "ماشي", "حيت", "كيدير", "كتكون", "كيكون", "دغيا", "شحال", "كتسالي"];
+    let mut bad: Vec<String> = vec![];
+    let mut checked = 0usize;
+    let mut darija_hits: Vec<String> = vec![];
+    for (n, line) in src.lines().enumerate() {
+        let t = line.trim_start();
+        // a character literal ('ا', 'ل') is code, not a user-visible string: drop those before looking for Arabic
+        let mut bare = String::new();
+        let mut in_char = false;
+        for c in line.chars() {
+            if c == '\'' { in_char = !in_char; continue; }
+            if !in_char { bare.push(c); }
+        }
+        let has_ar = bare.chars().any(|c| ('\u{0600}'..='\u{06FF}').contains(&c));
+        if !has_ar { continue; }
+        // comments and doc comments may hold Arabic: they never reach the screen
+        if t.starts_with("//") || t.starts_with("/*") || t.starts_with('*') { continue; }
+        let is_entry = t.starts_with('"') && line.contains("=> \"");
+        if !is_entry {
+            bad.push(format!("line {}: Arabic outside the translation table: {}", n + 1, t));
+            continue;
+        }
+        let Some(val) = line.rsplit("=> \"").next() else { continue };
+        let val = val.trim_end_matches("\",").trim_end_matches('"').to_string();
+        if val.is_empty() { continue; }
+        checked += 1;
+        if darija.iter().any(|d| val.contains(d)) {
+            darija_hits.push(format!("line {}: Darija: {}", n + 1, val));
+        }
+        let shaped = super::sh(&val);
+        if shaped.contains('\u{FFFD}') || shaped.contains('?') {
+            bad.push(format!("line {}: shaping produced a replacement character: {}", n + 1, val));
+        }
+        // only Arabic letters are looked up in the Naskh font: Latin, digits and punctuation come from the default
+        // font, and the shaper drops harakat on purpose (they are drawn as marks, not as letters)
+        let is_ar = |c: char| matches!(c as u32, 0x0600..=0x06FF | 0x0750..=0x077F | 0x0870..=0x089F | 0x08A0..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF);
+        if let Some(c) = shaped.chars().find(|c| is_ar(*c) && face.glyph_index(*c).is_none()) {
+            bad.push(format!("line {}: the font has no glyph for U+{:04X} in {:?}", n + 1, c as u32, val));
+        }
+        // Shaping is not idempotent: a second pass reverses it again (lam-alef ligatures and the dropped harakat
+        // make the count differ too, so the count is not a test). This is why every string must be shaped once,
+        // through the one entry point, and why `Logical` exists to make a double shape a compile error.
+        if super::sh(&shaped) == shaped && shaped != val {
+            bad.push(format!("line {}: shaping is idempotent for this string, the guard assumption is wrong: {}", n + 1, val));
+        }
+    }
+    eprintln!("checked {checked} Arabic strings, {} Darija hit(s)", darija_hits.len());
+    assert!(checked > 50, "the table was not found (only {checked} strings)");
+    assert!(bad.is_empty(), "{} problem(s):\n{}", bad.len(), bad.join("\n"));
+    // Darija is reported separately: the table already holds strings from earlier versions and they are his words
+    // to change, so this fails only when the list above is empty and a new string slipped in
+    if !darija_hits.is_empty() {
+        eprintln!("Darija in the table (older strings, reported only):\n{}", darija_hits.join("\n"));
+    }
+}

@@ -66,14 +66,26 @@ pub fn render_page_bgra(pdf: &PdfDocument<'static>, page: usize, dpi: u32) -> Op
         .ok()?;
     let img = bmp.as_image().ok()?.to_rgba8();
     let (w, h) = (img.width(), img.height());
-    let mut out: Vec<u8> = Vec::with_capacity((w as usize) * (h as usize) * 4);
-    for y in (0..h).rev() {
-        for x in 0..w {
-            let p = img.get_pixel(x, y);
-            out.extend_from_slice(&[p[2], p[1], p[0], 255]);
+    Some((w, h, bgra_flipped(img.as_raw(), w, h)))
+}
+
+/// The page pixels in the order GDI wants them: BGRA and bottom row first. One pass over the rows instead of a
+/// `get_pixel` call per pixel, which is what a 300 dpi page made slow.
+pub(crate) fn bgra_flipped(rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let row = (w as usize) * 4;
+    let mut out = vec![0u8; row * h as usize];
+    for y in 0..h as usize {
+        let src_start = (h as usize - 1 - y) * row;
+        let src = &rgba[src_start..src_start + row];
+        let dst = &mut out[y * row..(y + 1) * row];
+        for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = 255;
         }
     }
-    Some((w, h, out))
+    out
 }
 
 /// Windows' own dialogs take their words from the thread's UI language. Left alone the thread runs in

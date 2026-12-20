@@ -742,6 +742,8 @@ fn tr_inner(s: &str, shaped: bool) -> String {
         "English (English)" => "English (English)",
         "Arabic (Arabic)" => "العربية (العربية)",
         "{} pages, {} selected" => "{} صفحة، {} محددة",
+        "A print window is open. Close it before opening another file." => "نافذة الطباعة مفتوحة. أغلقها قبل فتح ملف آخر.",
+        "A print window is open. Close it before closing a tab." => "نافذة الطباعة مفتوحة. أغلقها قبل إغلاق تبويب.",
         "Printing" => "الطباعة",
         "Print comments and highlights" => "طباعة التعليقات والتظليل",
         "When this is on, comments, highlights, pen marks, signatures and stamps are printed on the page." => "عند تفعيله، تُطبع التعليقات والتظليل وخطوط القلم والتواقيع والأختام على الورقة.",
@@ -3400,6 +3402,12 @@ impl App {
     /// queue keeps the tabs in the order they were asked for (restoring a session, dropping several
     /// files at once).
     fn open(&mut self, path: PathBuf) {
+        // the modern print window reads the open document through a raw pointer, so the document it prints must not
+        // be replaced or dropped under it
+        if print_modern::is_busy() {
+            self.status = tr("A print window is open. Close it before opening another file.");
+            return;
+        }
         self.open_q.push_back(path);
         self.pump_open();
     }
@@ -11944,6 +11952,10 @@ impl App {
 
     fn close_doc_at(&mut self, i: usize) {
         if i >= self.docs.len() { return; }
+        if print_modern::is_busy() {
+            self.status = tr("A print window is open. Close it before closing a tab.");
+            return;
+        }
         let (pth, pg) = (self.docs[i].path.clone(), self.docs[i].current);
         if self.docs[i].zoom_init {
             let key = pth.to_string_lossy().to_string();

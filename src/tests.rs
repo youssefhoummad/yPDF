@@ -1664,3 +1664,11 @@ fn arabic_strings_shape_and_read_correctly() {
         eprintln!("Darija in the table (older strings, reported only):\n{}", darija_hits.join("\n"));
     }
 }
+
+#[test]
+fn page_pixels_come_out_bgra_with_the_bottom_row_first() {
+    // a 2x2 page: top row red then green, bottom row blue then white
+    let rgba: Vec<u8> = vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255];
+    let out = super::print::bgra_flipped(&rgba, 2, 2);
+    assert_eq!(out, vec![255, 0, 0, 255, 255, 255, 255, 255, 0, 0, 255, 255, 0, 255, 0, 255]);
+}

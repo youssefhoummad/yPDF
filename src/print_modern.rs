@@ -940,6 +940,16 @@ mod win {
             };
             let pw = desc.PageSize.Width.max(1.0);
             let ph = desc.PageSize.Height.max(1.0);
+            // The page keeps its own shape and is centred on the sheet: an A4 page on Letter paper, or a landscape
+            // page on portrait paper, must not be stretched to the paper (that squeezed the text and the marks).
+            let (pgw, pgh) = pdf
+                .pages()
+                .get(page as i32)
+                .map(|p| (p.width().value.max(1.0), p.height().value.max(1.0)))
+                .unwrap_or((pw, ph));
+            let fit = (pw / pgw).min(ph / pgh);
+            let (iw, ih) = (pgw * fit, pgh * fit);
+            let (ox, oy) = ((pw - iw) / 2.0, (ph - ih) / 2.0);
             let mut want_w = ((pw * desc.DpiX.max(96) as f32) / 96.0).round() as u32;
             // A very long document is rendered a little smaller per page: the paper still gets a
             // sharp page, and a 700 page job does not spend minutes producing it.
@@ -948,15 +958,15 @@ mod win {
             }
             let (sw, sh, px) = page_pixels(pdf, page, want_w, MAX_PRINT_PX).ok_or_else(|| windows::core::Error::from(E_FAIL))?;
             let dw = want_w.clamp(16, MAX_PRINT_PX);
-            let dh = (((dw as f32) * ph / pw).round() as u32).max(16);
+            let dh = (((dw as f32) * ih / iw).round() as u32).max(16);
             let img = scaled_topdown(&px, sw, sh, dw, dh);
             let bmp_props = D2D1_BITMAP_PROPERTIES1 {
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
                     alphaMode: D2D1_ALPHA_MODE_IGNORE,
                 },
-                dpiX: 96.0 * dw as f32 / pw,
-                dpiY: 96.0 * dh as f32 / ph,
+                dpiX: 96.0 * dw as f32 / iw,
+                dpiY: 96.0 * dh as f32 / ih,
                 bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
                 colorContext: core::mem::ManuallyDrop::new(None),
             };
@@ -970,7 +980,7 @@ mod win {
             let list_img: ID2D1Image = list.cast()?;
             ctx.SetTarget(&list_img);
             ctx.BeginDraw();
-            let rect = D2D_RECT_F { left: 0.0, top: 0.0, right: pw, bottom: ph };
+            let rect = D2D_RECT_F { left: ox, top: oy, right: ox + iw, bottom: oy + ih };
             ctx.DrawBitmap(&bmp, Some(&rect), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
             let _ = ctx.EndDraw(None, None);
             ctx.SetTarget(None::<&ID2D1Image>);

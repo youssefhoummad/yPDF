@@ -53,7 +53,14 @@ pub fn render_page_bgra(pdf: &PdfDocument<'static>, page: usize, dpi: u32) -> Op
     let _one = PDF_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let pg = pdf.pages().get(page as i32).ok()?;
     let w_pt = pg.width().value.max(1.0);
-    let target_w = ((w_pt * dpi as f32 / 72.0).round() as i32).max(1);
+    let mut target_w = ((w_pt * dpi as f32 / 72.0).round() as i32).max(1);
+    // 64 million pixels is about a 300 dpi A2 sheet: past that the bitmap is worth more memory than the page is
+    // worth ink, and a 300 dpi plotter page would ask for gigabytes
+    const MAX_PIXELS: f64 = 64_000_000.0;
+    let ratio = (pg.height().value / w_pt).max(0.01) as f64;
+    if (target_w as f64) * (target_w as f64) * ratio > MAX_PIXELS {
+        target_w = (MAX_PIXELS / ratio).sqrt().max(16.0) as i32;
+    }
     let bmp = pg
         .render_with_config(&PdfRenderConfig::new().set_target_width(target_w).rotate_if_landscape(PdfPageRenderRotation::None, false))
         .ok()?;
@@ -148,6 +155,9 @@ fn draw_pages(pdf: &PdfDocument<'static>, hdc: windows_sys::Win32::Graphics::Gdi
     }
     unsafe { SetStretchBltMode(hdc, HALFTONE) };
     let mut sent = 0usize;
+    // The copies loop is outside the page loop on purpose: the driver's own order for "1, 2, 3" with two copies
+    // is 1, 2, 3, 1, 2, 3. Inside it, every page came out twice in a row (1, 1, 2, 2), which is a different stack.
+    for _copy in 0..copies.max(1) {
     for page in from..=to {
         let Some((w, h, bits)) = render_page_bgra(pdf, page, dpi) else {
             unsafe { AbortDoc(hdc) };
@@ -172,21 +182,20 @@ fn draw_pages(pdf: &PdfDocument<'static>, hdc: windows_sys::Win32::Graphics::Gdi
         let s = (horz as f32 / w as f32).min(vert as f32 / h as f32);
         let (dw, dh) = (((w as f32 * s).round() as i32).max(1), ((h as f32 * s).round() as i32).max(1));
         let (x, y) = (((horz - dw) / 2).max(0), ((vert - dh) / 2).max(0));
-        for _ in 0..copies.max(1) {
-            if unsafe { StartPage(hdc) } <= 0 {
-                unsafe { AbortDoc(hdc) };
-                return Err("The printer stopped accepting pages.".to_string());
-            }
-            let drawn = unsafe {
-                StretchDIBits(hdc, x, y, dw, dh, 0, 0, w as i32, h as i32, bits.as_ptr() as *const core::ffi::c_void, &bmi, DIB_RGB_COLORS, SRCCOPY)
-            };
-            if drawn == 0 {
-                unsafe { AbortDoc(hdc) };
-                return Err("A page did not reach the printer.".to_string());
-            }
-            unsafe { EndPage(hdc) };
-            sent += 1;
+        if unsafe { StartPage(hdc) } <= 0 {
+            unsafe { AbortDoc(hdc) };
+            return Err("The printer stopped accepting pages.".to_string());
         }
+        let drawn = unsafe {
+            StretchDIBits(hdc, x, y, dw, dh, 0, 0, w as i32, h as i32, bits.as_ptr() as *const core::ffi::c_void, &bmi, DIB_RGB_COLORS, SRCCOPY)
+        };
+        if drawn == 0 {
+            unsafe { AbortDoc(hdc) };
+            return Err("A page did not reach the printer.".to_string());
+        }
+        unsafe { EndPage(hdc) };
+        sent += 1;
+    }
     }
     unsafe { EndDoc(hdc) };
     Ok(sent)
@@ -452,11 +461,20 @@ pub fn print_dialog(pdf: &PdfDocument<'static>, hwnd: isize, total: usize, dpi: 
             if dm_copies > 0 {
                 copies = dm_copies.min(99) as u16;
             }
-            let mut dm = unsafe { std::ptr::read(p) };
-            dm.dmFields |= DM_COPIES;
-            dm.Anonymous1.Anonymous1.dmCopies = 1;
-            if unsafe { ResetDCW(hdc, &dm) } == 0 {
-                copies = 1; // the driver keeps its own copy count
+            // A DEVMODE is followed by the driver's own private block (dmDriverExtra bytes) and ResetDCW reads
+            // that block: copying only the fixed part hands the driver a shorter buffer than it expects. The whole
+            // block is copied and only the copy count is changed.
+            let fixed = unsafe { (*p).dmSize as usize }.max(std::mem::size_of::<DEVMODEW>());
+            let extra = unsafe { (*p).dmDriverExtra as usize };
+            let mut buf = vec![0u8; fixed + extra];
+            unsafe { std::ptr::copy_nonoverlapping(p as *const u8, buf.as_mut_ptr(), fixed + extra) };
+            let dm = buf.as_mut_ptr() as *mut DEVMODEW;
+            unsafe {
+                (*dm).dmFields |= DM_COPIES;
+                (*dm).Anonymous1.Anonymous1.dmCopies = 1;
+                if ResetDCW(hdc, dm) == 0 {
+                    copies = 1; // the driver keeps its own copy count
+                }
             }
             unsafe { GlobalUnlock(a.devmode as *mut core::ffi::c_void) };
         }

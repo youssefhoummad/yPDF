@@ -13,7 +13,6 @@ rustybuzz = "0.20"
 miniz_oxide = "0.8"
 ttf-parser = "0.25"
 ab_glyph_rasterizer = "0.1"
-chacha20poly1305 = "0.10"
 raw-window-handle = "0.6"
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

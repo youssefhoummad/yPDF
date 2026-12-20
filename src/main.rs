@@ -5,7 +5,6 @@ mod pdfinc;
 mod aredit;
 mod emoji;
 mod sigtrace;
-mod undocrypt;
 #[cfg(test)]
 mod tests;
 
@@ -1595,12 +1594,11 @@ impl Drop for ExtDoc {
 
 fn undo_dir() -> PathBuf { std::env::temp_dir().join("ypdf-undo") }
 
-/// Removes temp copies that an earlier run left behind: two hours is longer than any session that could still
-/// recover from them, and the copies hold whole pages of her document.
+/// Removes temp copies that an earlier run left behind (older than 12 hours, so a second running window keeps its own).
 fn undo_cleanup_stale() {
     let Ok(rd) = std::fs::read_dir(undo_dir()) else { return };
     for e in rd.flatten() {
-        let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map(|a| a.as_secs() > 2 * 3600).unwrap_or(false);
+        let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map(|a| a.as_secs() > 12 * 3600).unwrap_or(false);
         let mine = e.file_name().to_string_lossy().starts_with(&format!("{}-", std::process::id()));
         if old && !mine { let _ = std::fs::remove_file(e.path()); }
     }
@@ -10031,9 +10029,7 @@ vroot(ui, |ui| {
                 std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
                 let uid = next_uid();
                 let path = dir.join(format!("{}-{}.pdf", std::process::id(), uid));
-                // sealed at rest: a copy holds whole pages, so it is never written in the clear. No key, no copy.
-                let sealed = undocrypt::seal(&db.bytes).ok_or("no key for the temporary copy")?;
-                std::fs::write(&path, &sealed).map_err(|e| e.to_string())?;
+                std::fs::write(&path, &db.bytes).map_err(|e| e.to_string())?;
                 Ok((db.sizes, path, uid))
             });
             match made {
@@ -10129,16 +10125,7 @@ vroot(ui, |ui| {
         for x in self.org_ext.iter_mut() {
             if let Some(p) = &x.tmp {
                 let Src::Bytes(b) = &*x.src;
-                if b.is_empty() {
-                    if let Ok(v) = std::fs::read(p) {
-                        // a copy that cannot be opened (cut short, tampered with, written by another key) is dropped
-                        // rather than loaded as garbage; the page shows as unavailable and undo of it is refused
-                        match undocrypt::open(&v) {
-                            Some(plain) => x.src = Src::bytes(plain),
-                            None => { let _ = std::fs::remove_file(p); x.tmp = None; }
-                        }
-                    }
-                }
+                if b.is_empty() { if let Ok(v) = std::fs::read(p) { x.src = Src::bytes(v); } }
             }
         }
     }

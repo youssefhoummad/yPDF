@@ -176,7 +176,8 @@ impl<'a> P<'a> {
                 let mut n = Vec::new();
                 let mut k = 0;
                 while k < t.len() {
-                    if t[k] == b'#' && k + 2 < t.len() + 0 && k + 2 <= t.len() - 1 + 0 {
+                    // two hex digits must follow the '#', so the slice below is inside the name
+                    if t[k] == b'#' && k + 2 < t.len() {
                         let h = std::str::from_utf8(&t[k + 1..k + 3]).ok().and_then(|x| u8::from_str_radix(x, 16).ok());
                         if let Some(h) = h {
                             n.push(h);
@@ -1468,6 +1469,8 @@ fn end_ops(tip: (f64, f64), other: (f64, f64), style: u8, w: f64, filled: bool) 
         }
         _ => {
             let h = s * 0.7;
+            // rounded on purpose, like the arrowheads in main.rs: the exact constant moves the mitre
+            #[allow(clippy::approx_constant)]
             let d = ((u.0 + n.0) * 0.7071, (u.1 + n.1) * 0.7071);
             format!("{} m {} l S\n", pt(tip.0 + d.0 * h, tip.1 + d.1 * h), pt(tip.0 - d.0 * h, tip.1 - d.1 * h))
         }

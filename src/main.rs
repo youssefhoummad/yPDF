@@ -6817,9 +6817,6 @@ impl App {
                                         ui.painter().circle_filled(Pos2::new(if rtl() { tg.max.x - 10.0 } else { tg.min.x + 10.0 }, tg.center().y), 5.0, c_muted().gamma_multiply(0.4));
                                     }
                                     if *enabled && resp.clicked() { if i == 0 { self.scroll_cont = !self.scroll_cont; } else { self.cover_pg = !self.cover_pg; } }
-                                    if i == 0 {
-                                    } else {
-                                    }
                                 }
                                 ui.add_space(10.0);
                                 let (ln, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
@@ -12627,6 +12624,9 @@ fn mend_shape(p: &egui::Painter, tip: Pos2, out: Vec2, style: u8, st: &MStyle) {
         }
         6 => { p.line_segment([tip + n * s * 0.9, tip - n * s * 0.9], stroke); }
         _ => {
+            // 0.7071 is 1/sqrt(2) rounded to four places on purpose: the exact constant draws a very slightly
+            // different mitre, and the arrowheads are calibrated against this one
+            #[allow(clippy::approx_constant)]
             let d = (u + n) * 0.7071 * s * 0.7;
             p.line_segment([tip + d, tip - d], stroke);
         }

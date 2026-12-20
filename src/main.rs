@@ -6542,7 +6542,7 @@ impl App {
             }
             let nav_w = 190.0;
             ui.painter().line_segment([mx(win, Pos2::new(win.min.x + nav_w, win.min.y + 52.0)), mx(win, Pos2::new(win.min.x + nav_w, win.max.y - 12.0))], Stroke::new(1.0_f32, c_border()));
-            let tabs: [(&str, Icon); 5] = [("General", Icon::Gear), ("View", Icon::Page), ("Commenting", Icon::Bubble), ("Measuring", Icon::Measure), ("Printing", Icon::DocBar)];
+            let tabs: [(&str, Icon); 5] = [("General", Icon::Gear), ("View", Icon::Page), ("Commenting", Icon::Bubble), ("Measuring", Icon::Measure), ("Printing", Icon::Print)];
             for (k, (name, ic)) in tabs.iter().enumerate() {
                 let r = mr(win, Rect::from_min_size(Pos2::new(win.min.x + 16.0, win.min.y + 64.0 + k as f32 * 52.0), Vec2::new(nav_w - 32.0, 40.0)));
                 let resp = ui.interact(r, egui::Id::new(("set_tab", k)), Sense::click());

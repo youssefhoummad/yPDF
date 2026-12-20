@@ -6526,7 +6526,7 @@ impl App {
             }
             let nav_w = 190.0;
             ui.painter().line_segment([mx(win, Pos2::new(win.min.x + nav_w, win.min.y + 52.0)), mx(win, Pos2::new(win.min.x + nav_w, win.max.y - 12.0))], Stroke::new(1.0_f32, c_border()));
-            let tabs: [(&str, Icon); 4] = [("General", Icon::Gear), ("View", Icon::Page), ("Commenting", Icon::Bubble), ("Measuring", Icon::Measure)];
+            let tabs: [(&str, Icon); 5] = [("General", Icon::Gear), ("View", Icon::Page), ("Commenting", Icon::Bubble), ("Measuring", Icon::Measure), ("Printing", Icon::DocBar)];
             for (k, (name, ic)) in tabs.iter().enumerate() {
                 let r = mr(win, Rect::from_min_size(Pos2::new(win.min.x + 16.0, win.min.y + 64.0 + k as f32 * 52.0), Vec2::new(nav_w - 32.0, 40.0)));
                 let resp = ui.interact(r, egui::Id::new(("set_tab", k)), Sense::click());
@@ -6707,20 +6707,6 @@ impl App {
                                     });
                                     ui.add_space(8.0);
                                 }
-                            });
-                            ui.add_space(16.0);
-                            head(ui, &tr("Printing"));
-                            panel(ui, &mut |ui| {
-                                let mut on = self.print_annots;
-                                if fl_check(ui, &mut on, &tr("Print comments and highlights")).changed() { self.print_annots = on; }
-                                ui.add_space(4.0);
-                                wl_text(ui, &tr("When this is on, comments, highlights, pen marks, signatures and stamps are printed on the page."), 12.0, |t| egui::RichText::new(t).size(12.0).color(c_muted()));
-                                ui.add_space(12.0);
-                                wl_text(ui, &sh(&tr("Print window")), 13.0, |t| egui::RichText::new(t).size(13.0).color(c_txt()));
-                                ui.add_space(6.0);
-                                let mut sel = self.print_ui as usize;
-                                let labels = [tr("Modern"), tr("Classic")];
-                                if fl_seg(ui, &mut sel, &labels) { self.print_ui = sel as u8; }
                             });
                             ui.add_space(16.0);
                             head(ui, &tr("Application Language"));
@@ -6985,6 +6971,23 @@ impl App {
                                         }
                                     }
                                 });
+                            });
+                        }
+                        4 => {
+                            head(ui, &tr("Printing"));
+                            panel(ui, &mut |ui| {
+                                let mut on = self.print_annots;
+                                if fl_check(ui, &mut on, &tr("Print comments and highlights")).changed() { self.print_annots = on; }
+                                ui.add_space(6.0);
+                                // wl takes the English key and does the wrapping and shaping itself; handing it an
+                                // already shaped string shaped it twice, which is what came out reversed on screen
+                                wl(ui, "When this is on, comments, highlights, pen marks, signatures and stamps are printed on the page.", 12.0, |t| egui::RichText::new(t).size(12.0).color(c_muted()));
+                                ui.add_space(14.0);
+                                wl(ui, "Print window", 13.0, |t| egui::RichText::new(t).size(13.0).color(c_txt()));
+                                ui.add_space(8.0);
+                                let mut sel = self.print_ui as usize;
+                                let labels = [tr("Modern"), tr("Classic")];
+                                if lite_filter(ui, &mut sel, &labels) { self.print_ui = sel as u8; }
                             });
                         }
                         _ => {

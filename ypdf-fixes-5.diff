@@ -1,7 +1,15 @@
+diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/.cargo/config.toml new/.cargo/config.toml
+--- fixed_tree/.cargo/config.toml	1970-01-01 00:00:00.000000000 +0000
++++ new/.cargo/config.toml	2026-12-20 09:10:52.013979826 +0100
+@@ -0,0 +1,4 @@
++# The MSVC runtime is linked statically, so the exe runs on a clean Windows machine with nothing installed
++# (no VC++ redistributable). The workflow sets the same flag, so a local build matches the shipped one.
++[target.x86_64-pc-windows-msvc]
++rustflags = ["-C", "target-feature=+crt-static"]
 diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/.github/workflows/build-windows-x64.yml new/.github/workflows/build-windows-x64.yml
 --- fixed_tree/.github/workflows/build-windows-x64.yml	1970-01-01 00:00:00.000000000 +0000
-+++ new/.github/workflows/build-windows-x64.yml	2026-12-20 09:01:50.772760448 +0100
-@@ -0,0 +1,64 @@
++++ new/.github/workflows/build-windows-x64.yml	2026-12-20 09:14:25.430034689 +0100
+@@ -0,0 +1,79 @@
 +# Builds ypdf.exe for Windows x64 on a Windows runner, which already has the MSVC toolchain, and ships it
 +# together with the pdfium.dll it loads from its own folder. Nothing is published unless this workflow runs:
 +# a push to main or a tag builds and uploads an artifact, a tag also attaches both files to a release, and
@@ -38,8 +46,23 @@ diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/.github/
 +          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
 +          restore-keys: ${{ runner.os }}-cargo-
 +
-+      - name: Build
++      - name: Build (static MSVC runtime)
++        env:
++          RUSTFLAGS: -C target-feature=+crt-static
 +        run: cargo build --release --target x86_64-pc-windows-msvc
++
++      # Fails the build if the exe ever starts depending on the VC++ redistributable again. Reads the
++      # import table strings straight out of the file, so it needs nothing from the toolchain on PATH.
++      - name: Check the exe needs nothing installed
++        shell: pwsh
++        run: |
++          $ErrorActionPreference = 'Stop'
++          $exe = 'target/x86_64-pc-windows-msvc/release/ypdf.exe'
++          $txt = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($exe))
++          $bad = @('VCRUNTIME140.dll','MSVCP140.dll','api-ms-win-crt')
++          $found = $bad | Where-Object { $txt.Contains($_) }
++          if ($found) { throw "the exe still needs the VC++ runtime: $found" }
++          Write-Host 'no VC++ runtime imports'
 +
 +      - name: Collect the exe and its pdfium.dll
 +        shell: pwsh
@@ -130,8 +153,8 @@ diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/CHANGES.
  This is the source she sent (`ypdf-modern-src-69fc9b6b`) plus the changes below.
 diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/README.md new/README.md
 --- fixed_tree/README.md	1970-01-01 00:00:00.000000000 +0000
-+++ new/README.md	2026-12-20 09:01:50.773373439 +0100
-@@ -0,0 +1,29 @@
++++ new/README.md	2026-12-20 09:10:52.031699891 +0100
+@@ -0,0 +1,36 @@
 +# yPDF
 +
 +A PDF reader for Windows written in Rust with egui/eframe, with Arabic shaping and harakat handling,
@@ -144,6 +167,13 @@ diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/README.m
 +- `src/print.rs`, `src/print_modern.rs` — the classic and modern Windows print dialogs
 +- `src/defapp.rs`, `src/emoji.rs`, `src/sigtrace.rs` — default-app registration, colour emoji, signature tracing
 +- `src/tests.rs` — the test suite
++
++## What it needs on a Windows machine
++
++Nothing. `ypdf.exe` is built with the static MSVC runtime (`-C target-feature=+crt-static`, see
++`.cargo/config.toml` and the workflow), so no VC++ redistributable has to be installed, and `pdfium.dll`
++links only against Windows itself (KERNEL32, USER32, GDI32, ADVAPI32). Unzip both files into one folder
++and run `ypdf.exe`. Windows shows an "unknown publisher" warning because the exe is not code-signed.
 +
 +## Build
 +
@@ -163,7 +193,7 @@ diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/README.m
 +License.
 diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/src/main.rs new/src/main.rs
 --- fixed_tree/src/main.rs	2026-12-20 01:27:07.000000000 +0100
-+++ new/src/main.rs	2026-12-20 09:06:17.994026956 +0100
++++ new/src/main.rs	2026-12-20 09:45:09.313859574 +0100
 @@ -20,7 +20,35 @@
  static NEXT_UID: AtomicU64 = AtomicU64::new(1);
  fn next_uid() -> u64 { NEXT_UID.fetch_add(1, Ordering::Relaxed) }
@@ -236,7 +266,22 @@ diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/src/main
          "Restore the tabs from the last session" => "استعد تبويبات آخر جلسة",
          "When this is on, the tabs that were open come back the next time the app starts." => "ملي يكون مفعّل، التبويبات اللي كانت محلولة كترجع ملي كتحل التطبيق من جديد.",
          "Enable area capture with right-click drag" => "فعّل التقاط منطقة بالسحب بالزر الأيمن",
-@@ -1675,7 +1709,7 @@
+@@ -1560,11 +1594,12 @@
+ 
+ fn undo_dir() -> PathBuf { std::env::temp_dir().join("ypdf-undo") }
+ 
+-/// Removes temp copies that an earlier run left behind (older than 12 hours, so a second running window keeps its own).
++/// Removes temp copies that an earlier run left behind: two hours is longer than any session that could still
++/// recover from them, and the copies hold whole pages of her document.
+ fn undo_cleanup_stale() {
+     let Ok(rd) = std::fs::read_dir(undo_dir()) else { return };
+     for e in rd.flatten() {
+-        let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map(|a| a.as_secs() > 12 * 3600).unwrap_or(false);
++        let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map(|a| a.as_secs() > 2 * 3600).unwrap_or(false);
+         let mine = e.file_name().to_string_lossy().starts_with(&format!("{}-", std::process::id()));
+         if old && !mine { let _ = std::fs::remove_file(e.path()); }
+     }
+@@ -1675,7 +1710,7 @@
      }
      if sizes.is_empty() { return Err("no images".into()); }
      let bytes = doc.save_to_bytes().map_err(|e| format!("{e:?}"))?;
@@ -245,7 +290,7 @@ diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/src/main
  }
  
  /// One filled page of the given size and colour.
-@@ -1685,7 +1719,7 @@
+@@ -1685,7 +1720,7 @@
      let r = PdfPagePathObject::new_rect(&doc, PdfRect::new_from_values(0.0, 0.0, h, w), None, None, Some(PdfColor::new(rgb[0], rgb[1], rgb[2], 255))).map_err(|e| format!("{e:?}"))?;
      page.objects_mut().add_path_object(r).map_err(|e| format!("{e:?}"))?;
      let bytes = doc.save_to_bytes().map_err(|e| format!("{e:?}"))?;
@@ -254,7 +299,7 @@ diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/src/main
  }
  
  fn fl_radio(ui: &mut egui::Ui, on: bool, label: &str) -> bool {
-@@ -1741,12 +1775,12 @@
+@@ -1741,12 +1776,12 @@
  
  fn tlog_init() {
      TLOG.get_or_init(|| {
@@ -271,7 +316,7 @@ diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/src/main
          T0.get_or_init(std::time::Instant::now);
          let m = std::sync::Mutex::new(f);
          {
-@@ -1783,11 +1817,11 @@
+@@ -1783,11 +1818,11 @@
  fn build_pages(p: &'static Pdfium, src: &Arc<Src>, plan: &[Plan], exts: &[Arc<Src>]) -> Result<Built, String> {
      let t0 = std::time::Instant::now();
      let Src::Bytes(b) = &**src;
@@ -285,7 +330,7 @@ diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/src/main
      }
      let t_load = t0.elapsed();
      let mut nd = p.create_new_pdf().map_err(|e| format!("{e:?}"))?;
-@@ -2488,14 +2522,16 @@
+@@ -2488,14 +2523,16 @@
          let mut it = l.split_whitespace();
          match it.next() {
              Some("S") => {
@@ -304,7 +349,7 @@ diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/src/main
                      if pts.len() >= 2 {
                          s.strokes.push(pts);
                      }
-@@ -2783,6 +2819,12 @@
+@@ -2783,6 +2820,12 @@
      page_focus: bool,
      set_tab: usize,
      set_opts: [bool; 5],
@@ -317,7 +362,7 @@ diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/src/main
      set_tog: [bool; 3],
      author: String,
      covers: HashMap<PathBuf, egui::TextureHandle>,
-@@ -2923,9 +2965,9 @@
+@@ -2923,9 +2966,9 @@
      b.iter().map(|&x| x as char).collect()
  }
  
@@ -329,7 +374,7 @@ diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/src/main
      let rgb = |o: Option<&Obj>| -> Option<[u8; 3]> {
          let a = o?.arr()?;
          let v: Vec<f64> = a.iter().filter_map(|x| x.num()).collect();
-@@ -3258,13 +3300,15 @@
+@@ -3258,13 +3301,15 @@
  /// Everything a newly opened file needs, built off the UI thread: the bytes are read once and shared
  /// by pdfium, the annotation import and the tab.
  fn build_doc(p: &'static Pdfium, path: PathBuf, dir: Option<bool>) -> Result<(Doc, u64), (PathBuf, String)> {
@@ -349,7 +394,7 @@ diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/src/main
          Ok(pdf) => pdf,
          Err(e) => return Err((path, format!("{e:?}"))),
      };
-@@ -3273,7 +3317,12 @@
+@@ -3273,7 +3318,12 @@
      let (imp_notes, imp_ink, imp_extras, imp_marks, imp_cnt) = import_annots(&pdf, &disk_annots(&file_bytes));
      let has_text = doc_has_text(&pdf);
      let imp_stk: Vec<Placed> = EMOJI_IMP.lock().map(|g| g.iter().map(|(pg, pos, rot, sc, k)| Placed { rot: *rot, scale: *sc, page: *pg, pos: *pos, idx: *k }).collect()).unwrap_or_default();
@@ -363,7 +408,7 @@ diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/src/main
      let mut fc: Vec<(usize, String)> = vec![];
      for pi in 0..n {
          if let Ok(pg) = pdf.pages().get(pi as i32) {
-@@ -3311,7 +3360,7 @@
+@@ -3311,7 +3361,7 @@
          title,
          pdf,
          uid: next_uid(),
@@ -372,7 +417,7 @@ diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/src/main
          sizes,
          ink: imp_ink,
          marks: imp_marks,
-@@ -4349,6 +4398,7 @@
+@@ -4349,6 +4399,7 @@
          t.push_str(&format!("lang={}\ntheme={}\npaper={}\nnote_font={}\n", lang(), if theme_auto() { 3 } else { theme() }, PAPER_IX.with(|c| c.get()), NOTE_FONT.with(|c| c.get())));
          let fam = FAMS.with(|f| f.borrow().get(NOTE_FAM.with(|c| c.get())).map(|x| x.0.clone()).unwrap_or_default());
          t.push_str(&format!("note_fam={}\naccent={}\n", fam, accent_mode()));
@@ -380,7 +425,7 @@ diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/src/main
          t.push_str(&format!("tog={}\nopts={}\n", self.set_tog.iter().map(|x| b(*x)).collect::<Vec<_>>().join(","), self.set_opts.iter().map(|x| b(*x)).collect::<Vec<_>>().join(",")));
          for (p, r) in self.doc_dirs.iter().rev().take(200) { t.push_str(&format!("docdir={}{}\n", if *r { "R" } else { "L" }, p.replace(['\n', '\r'], " "))); }
          for (p, z) in self.doc_zooms.iter().rev().take(200) { t.push_str(&format!("doczoom={:.3}|{}\n", z, p.replace(['\n', '\r'], " "))); }
-@@ -4378,6 +4428,8 @@
+@@ -4378,6 +4429,8 @@
              // both switches are read exactly as saved: neither is recomputed from the other, so a launch can
              // never change what she set
          }
@@ -389,7 +434,7 @@ diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/src/main
          if let Some(_v) = setting(&kv, "emoji") { self.emoji_on = true; }
          if let Some(v) = setting(&kv, "notify_default") { self.def_notify = v.trim() == "1"; }
          for (k, v) in kv.iter() {
-@@ -6656,6 +6708,20 @@
+@@ -6656,6 +6709,20 @@
                                  }
                              });
                              ui.add_space(16.0);
@@ -410,7 +455,7 @@ diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/src/main
                              head(ui, &tr("Application Language"));
                              panel(ui, &mut |ui| {
                                  let langs = ["English", "Arabic"];
-@@ -9823,14 +9889,13 @@
+@@ -9823,14 +9890,13 @@
                          let (tx, rx) = mpsc::channel::<InsRes>();
                          let _ = std::thread::Builder::new().name("org-insert".into()).stack_size(16 << 20).spawn(move || {
                              let r: InsRes = (|| {
@@ -427,7 +472,7 @@ diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/src/main
                              })();
                              let _ = tx.send(r);
                          });
-@@ -9971,7 +10036,7 @@
+@@ -9971,7 +10037,7 @@
                  Ok((sizes, path, uid)) => {
                      del_ext = Some(self.org_ext.len());
                      for (k, i) in dels.iter().enumerate() { del_idx.insert(*i, k); }
@@ -436,7 +481,7 @@ diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/src/main
                  }
                  Err(e) => { tlog(&format!("deleted-pages temp copy failed: {e}")); }
              }
-@@ -10010,7 +10075,7 @@
+@@ -10010,7 +10076,7 @@
          if d >= self.docs.len() { return false; }
          let Ok(p) = self.pdfium.clone() else { return false };
          let Src::Bytes(b) = &*sn.src;
@@ -445,7 +490,7 @@ diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/src/main
          let doc = &mut self.docs[d];
          doc.org_ops = sn.id;
          doc.ink = sn.ink;
-@@ -10060,7 +10125,7 @@
+@@ -10060,7 +10126,7 @@
          for x in self.org_ext.iter_mut() {
              if let Some(p) = &x.tmp {
                  let Src::Bytes(b) = &*x.src;
@@ -454,7 +499,7 @@ diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/src/main
              }
          }
      }
-@@ -10070,7 +10135,7 @@
+@@ -10070,7 +10136,7 @@
          for x in self.org_ext.iter_mut() {
              if x.tmp.is_some() {
                  let Src::Bytes(b) = &*x.src;
@@ -463,7 +508,7 @@ diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/src/main
              }
          }
      }
-@@ -10130,7 +10195,7 @@
+@@ -10130,7 +10196,7 @@
          doc.org_seq += 1;
          doc.org_ops = doc.org_seq;
          doc.uid = next_uid();
@@ -472,7 +517,7 @@ diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/src/main
          doc.pdf = nd;
          doc.sizes = sizes;
          doc.current = 0;
-@@ -10711,6 +10776,9 @@
+@@ -10711,6 +10777,9 @@
                  page_focus: false,
                  set_tab: 0,
                  set_opts: [false, false, true, false, true],
@@ -482,7 +527,7 @@ diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/src/main
                  set_tog: [true, false, true],
                  author: String::new(),
                  covers: HashMap::new(),
-@@ -12030,6 +12098,30 @@
+@@ -12030,6 +12099,30 @@
          }
      }
  
@@ -513,7 +558,7 @@ diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/src/main
      /// Ctrl+P: hands printing to the Windows dialog, which owns printer, copies, page range,
      /// orientation and the driver's own options. We only render the pages and give them over.
      fn print_now(&mut self) {
-@@ -12044,15 +12136,17 @@
+@@ -12044,15 +12137,17 @@
              self.status = "A print job is already open".to_string();
              return;
          }
@@ -533,7 +578,7 @@ diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/src/main
              Ok(print::Printed::Cancelled) => {}
              Ok(print::Printed::Sent) => self.status = "Sent to the printer".to_string(),
              Err(e) => self.status = e,
-@@ -12068,7 +12162,8 @@
+@@ -12068,7 +12163,8 @@
          }
          let total = self.docs[d].sizes.len().max(1);
          self.status = "The modern print dialog did not answer. Using the older one.".to_string();
@@ -543,7 +588,7 @@ diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/src/main
              Ok(print::Printed::Cancelled) => {}
              Ok(print::Printed::Sent) => self.status = "Sent to the printer".to_string(),
              Err(e) => self.status = e,
-@@ -12083,7 +12178,9 @@
+@@ -12083,7 +12179,9 @@
          let total = self.docs[d].sizes.len().max(1);
          let (w, h) = self.docs[d].sizes.first().copied().unwrap_or((595.0, 842.0));
          let job = print::PrintJob { printer: String::new(), from: 0, to: total - 1, copies: 1, landscape: w > h, dpi: print::DPI_TEXT };
@@ -622,8 +667,95 @@ diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/src/pdfi
          p.xref.insert(6, Ent::InStm(7, 0));
 diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/src/print.rs new/src/print.rs
 --- fixed_tree/src/print.rs	2026-12-20 02:07:22.000000000 +0100
-+++ new/src/print.rs	2026-12-20 09:06:17.996973620 +0100
-@@ -501,13 +501,13 @@
++++ new/src/print.rs	2026-12-20 09:46:52.281575405 +0100
+@@ -53,7 +53,14 @@
+     let _one = PDF_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+     let pg = pdf.pages().get(page as i32).ok()?;
+     let w_pt = pg.width().value.max(1.0);
+-    let target_w = ((w_pt * dpi as f32 / 72.0).round() as i32).max(1);
++    let mut target_w = ((w_pt * dpi as f32 / 72.0).round() as i32).max(1);
++    // 64 million pixels is about a 300 dpi A2 sheet: past that the bitmap is worth more memory than the page is
++    // worth ink, and a 300 dpi plotter page would ask for gigabytes
++    const MAX_PIXELS: f64 = 64_000_000.0;
++    let ratio = (pg.height().value / w_pt).max(0.01) as f64;
++    if (target_w as f64) * (target_w as f64) * ratio > MAX_PIXELS {
++        target_w = (MAX_PIXELS / ratio).sqrt().max(16.0) as i32;
++    }
+     let bmp = pg
+         .render_with_config(&PdfRenderConfig::new().set_target_width(target_w).rotate_if_landscape(PdfPageRenderRotation::None, false))
+         .ok()?;
+@@ -148,6 +155,9 @@
+     }
+     unsafe { SetStretchBltMode(hdc, HALFTONE) };
+     let mut sent = 0usize;
++    // The copies loop is outside the page loop on purpose: the driver's own order for "1, 2, 3" with two copies
++    // is 1, 2, 3, 1, 2, 3. Inside it, every page came out twice in a row (1, 1, 2, 2), which is a different stack.
++    for _copy in 0..copies.max(1) {
+     for page in from..=to {
+         let Some((w, h, bits)) = render_page_bgra(pdf, page, dpi) else {
+             unsafe { AbortDoc(hdc) };
+@@ -172,21 +182,20 @@
+         let s = (horz as f32 / w as f32).min(vert as f32 / h as f32);
+         let (dw, dh) = (((w as f32 * s).round() as i32).max(1), ((h as f32 * s).round() as i32).max(1));
+         let (x, y) = (((horz - dw) / 2).max(0), ((vert - dh) / 2).max(0));
+-        for _ in 0..copies.max(1) {
+-            if unsafe { StartPage(hdc) } <= 0 {
+-                unsafe { AbortDoc(hdc) };
+-                return Err("The printer stopped accepting pages.".to_string());
+-            }
+-            let drawn = unsafe {
+-                StretchDIBits(hdc, x, y, dw, dh, 0, 0, w as i32, h as i32, bits.as_ptr() as *const core::ffi::c_void, &bmi, DIB_RGB_COLORS, SRCCOPY)
+-            };
+-            if drawn == 0 {
+-                unsafe { AbortDoc(hdc) };
+-                return Err("A page did not reach the printer.".to_string());
+-            }
+-            unsafe { EndPage(hdc) };
+-            sent += 1;
++        if unsafe { StartPage(hdc) } <= 0 {
++            unsafe { AbortDoc(hdc) };
++            return Err("The printer stopped accepting pages.".to_string());
+         }
++        let drawn = unsafe {
++            StretchDIBits(hdc, x, y, dw, dh, 0, 0, w as i32, h as i32, bits.as_ptr() as *const core::ffi::c_void, &bmi, DIB_RGB_COLORS, SRCCOPY)
++        };
++        if drawn == 0 {
++            unsafe { AbortDoc(hdc) };
++            return Err("A page did not reach the printer.".to_string());
++        }
++        unsafe { EndPage(hdc) };
++        sent += 1;
++    }
+     }
+     unsafe { EndDoc(hdc) };
+     Ok(sent)
+@@ -452,11 +461,20 @@
+             if dm_copies > 0 {
+                 copies = dm_copies.min(99) as u16;
+             }
+-            let mut dm = unsafe { std::ptr::read(p) };
+-            dm.dmFields |= DM_COPIES;
+-            dm.Anonymous1.Anonymous1.dmCopies = 1;
+-            if unsafe { ResetDCW(hdc, &dm) } == 0 {
+-                copies = 1; // the driver keeps its own copy count
++            // A DEVMODE is followed by the driver's own private block (dmDriverExtra bytes) and ResetDCW reads
++            // that block: copying only the fixed part hands the driver a shorter buffer than it expects. The whole
++            // block is copied and only the copy count is changed.
++            let fixed = unsafe { (*p).dmSize as usize }.max(std::mem::size_of::<DEVMODEW>());
++            let extra = unsafe { (*p).dmDriverExtra as usize };
++            let mut buf = vec![0u8; fixed + extra];
++            unsafe { std::ptr::copy_nonoverlapping(p as *const u8, buf.as_mut_ptr(), fixed + extra) };
++            let dm = buf.as_mut_ptr() as *mut DEVMODEW;
++            unsafe {
++                (*dm).dmFields |= DM_COPIES;
++                (*dm).Anonymous1.Anonymous1.dmCopies = 1;
++                if ResetDCW(hdc, dm) == 0 {
++                    copies = 1; // the driver keeps its own copy count
++                }
+             }
+             unsafe { GlobalUnlock(a.devmode as *mut core::ffi::c_void) };
+         }
+@@ -501,13 +519,13 @@
      fn GetProcAddress(lib: isize, name: *const u8) -> *const core::ffi::c_void;
  }
  
@@ -641,7 +773,7 @@ diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/src/prin
              return;
 diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/src/print_modern.rs new/src/print_modern.rs
 --- fixed_tree/src/print_modern.rs	2026-12-20 02:07:22.000000000 +0100
-+++ new/src/print_modern.rs	2026-12-20 09:06:17.997656112 +0100
++++ new/src/print_modern.rs	2026-12-20 09:47:51.378275719 +0100
 @@ -98,7 +98,10 @@
  
      // A page is never rendered wider than this, whatever the printer resolution says. Beyond it the
@@ -701,20 +833,57 @@ diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/src/prin
          let img = scaled_topdown(&px, sw, sh, dw, dh);
          let (dev, ctx) = gpu_both(o)?;
          // DrawPage takes a surface it renders itself: a plain shader resource is not enough, the
-@@ -945,8 +946,8 @@
+@@ -939,23 +940,33 @@
+             };
+             let pw = desc.PageSize.Width.max(1.0);
+             let ph = desc.PageSize.Height.max(1.0);
++            // The page keeps its own shape and is centred on the sheet: an A4 page on Letter paper, or a landscape
++            // page on portrait paper, must not be stretched to the paper (that squeezed the text and the marks).
++            let (pgw, pgh) = pdf
++                .pages()
++                .get(page as i32)
++                .map(|p| (p.width().value.max(1.0), p.height().value.max(1.0)))
++                .unwrap_or((pw, ph));
++            let fit = (pw / pgw).min(ph / pgh);
++            let (iw, ih) = (pgw * fit, pgh * fit);
++            let (ox, oy) = ((pw - iw) / 2.0, (ph - ih) / 2.0);
+             let mut want_w = ((pw * desc.DpiX.max(96) as f32) / 96.0).round() as u32;
+             // A very long document is rendered a little smaller per page: the paper still gets a
+             // sharp page, and a 700 page job does not spend minutes producing it.
              if pages.len() > 150 {
                  want_w = want_w.min(1000);
              }
 -            let (sw, sh, px) = page_pixels(pdf, page, want_w).ok_or_else(|| windows::core::Error::from(E_FAIL))?;
 -            let dw = want_w.clamp(16, MAX_PAGE_PX);
+-            let dh = (((dw as f32) * ph / pw).round() as u32).max(16);
 +            let (sw, sh, px) = page_pixels(pdf, page, want_w, MAX_PRINT_PX).ok_or_else(|| windows::core::Error::from(E_FAIL))?;
 +            let dw = want_w.clamp(16, MAX_PRINT_PX);
-             let dh = (((dw as f32) * ph / pw).round() as u32).max(16);
++            let dh = (((dw as f32) * ih / iw).round() as u32).max(16);
              let img = scaled_topdown(&px, sw, sh, dw, dh);
              let bmp_props = D2D1_BITMAP_PROPERTIES1 {
+                 pixelFormat: D2D1_PIXEL_FORMAT {
+                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                     alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                 },
+-                dpiX: 96.0 * dw as f32 / pw,
+-                dpiY: 96.0 * dh as f32 / ph,
++                dpiX: 96.0 * dw as f32 / iw,
++                dpiY: 96.0 * dh as f32 / ih,
+                 bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                 colorContext: core::mem::ManuallyDrop::new(None),
+             };
+@@ -969,7 +980,7 @@
+             let list_img: ID2D1Image = list.cast()?;
+             ctx.SetTarget(&list_img);
+             ctx.BeginDraw();
+-            let rect = D2D_RECT_F { left: 0.0, top: 0.0, right: pw, bottom: ph };
++            let rect = D2D_RECT_F { left: ox, top: oy, right: ox + iw, bottom: oy + ih };
+             ctx.DrawBitmap(&bmp, Some(&rect), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+             let _ = ctx.EndDraw(None, None);
+             ctx.SetTarget(None::<&ID2D1Image>);
 diff -ruN -x '*.zip' -x 'ypdf-fixes*.diff' -x .git -x target fixed_tree/src/tests.rs new/src/tests.rs
 --- fixed_tree/src/tests.rs	2026-12-20 08:05:54.460615292 +0100
-+++ new/src/tests.rs	2026-12-20 08:05:54.460615292 +0100
++++ new/src/tests.rs	2026-12-20 09:45:09.268786140 +0100
 @@ -1332,13 +1332,13 @@
          assert_eq!(sizes.len(), 2);
          for (s, e) in sizes.iter().zip(expect.iter()) { assert!((s.0 - e.0).abs() < 1.0 && (s.1 - e.1).abs() < 1.0, "{mode} {s:?} {e:?}"); }

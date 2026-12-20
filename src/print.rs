@@ -501,13 +501,13 @@ extern "system" {
     fn GetProcAddress(lib: isize, name: *const u8) -> *const core::ffi::c_void;
 }
 
-/// One line, written and closed at once, beside the exe when that folder is writable.
+/// One line, written and closed at once, in the app's own folder: a distributed build must not write beside the exe.
 #[cfg(windows)]
 fn probe_log(line: &str) {
     use std::io::Write;
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let text = format!("t={} {}\n", secs, line);
-    let near = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())).map(|d| d.join("ypdf-modern-probe.txt"));
+    let near = Some(crate::app_dir().join("ypdf-modern-probe.txt"));
     for p in near.into_iter().chain(std::iter::once(std::env::temp_dir().join("ypdf-modern-probe.txt"))) {
         if std::fs::OpenOptions::new().create(true).append(true).open(&p).and_then(|mut f| f.write_all(text.as_bytes())).is_ok() {
             return;

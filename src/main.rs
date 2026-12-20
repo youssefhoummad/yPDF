@@ -1775,12 +1775,12 @@ static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
 fn tlog_init() {
     TLOG.get_or_init(|| {
-        let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|x| x.to_path_buf()));
+        // written in the app's own folder: a distributed build must not scatter logs beside the exe
         let env_on = std::env::var("YPDF_TIMING").map(|v| !v.is_empty() && v != "0").unwrap_or(false);
-        let marker = exe_dir.as_ref().map_or(false, |d| d.join("ypdf-timing.on").exists()) || app_dir().join("ypdf-timing.on").exists();
+        let dir = app_dir();
+        let marker = dir.join("ypdf-timing.on").exists();
         if !env_on && !marker { return None; }
-        let open = |p: PathBuf| std::fs::OpenOptions::new().create(true).append(true).open(p).ok();
-        let f = exe_dir.and_then(|d| open(d.join("ypdf-timing.log"))).or_else(|| open(app_dir().join("ypdf-timing.log")))?;
+        let f = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("ypdf-timing.log")).ok()?;
         T0.get_or_init(std::time::Instant::now);
         let m = std::sync::Mutex::new(f);
         {
@@ -2522,14 +2522,16 @@ fn load_sigs() -> Vec<Sig> {
         let mut it = l.split_whitespace();
         match it.next() {
             Some("S") => {
-                let v: Vec<f32> = it.filter_map(|x| x.parse().ok()).collect();
+                // a hand-edited or damaged file can hold "nan" and "inf", which parse as f32 and then poison
+                // every coordinate they touch; they are not numbers a signature can have
+                let v: Vec<f32> = it.filter_map(|x| x.parse::<f32>().ok()).filter(|x| x.is_finite()).collect();
                 if v.len() >= 5 {
                     out.push(Sig { ar: v[0].clamp(0.05, 50.0), base: [v[1] as u8, v[2] as u8, v[3] as u8], wrel: v[4].clamp(0.002, 0.2), strokes: vec![] });
                 }
             }
             Some("P") => {
                 if let Some(s) = out.last_mut() {
-                    let pts: Vec<(f32, f32)> = it.filter_map(|p| p.split_once(',').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))).collect();
+                    let pts: Vec<(f32, f32)> = it.filter_map(|p| p.split_once(',').and_then(|(a, b)| Some((a.parse::<f32>().ok()?, b.parse::<f32>().ok()?)))).filter(|(x, y)| x.is_finite() && y.is_finite()).collect();
                     if pts.len() >= 2 {
                         s.strokes.push(pts);
                     }

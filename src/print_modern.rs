@@ -98,7 +98,10 @@ mod win {
 
     // A page is never rendered wider than this, whatever the printer resolution says. Beyond it the
     // gain is invisible and the bitmap gets big.
+    /// Preview pages: enough for the dialog's pane, cheap to redraw while the settings are changed.
     const MAX_PAGE_PX: u32 = 1400;
+    /// Real printed pages: 3600 px across A4 is about 300 dpi, where small Arabic text and its marks stay solid.
+    const MAX_PRINT_PX: u32 = 3600;
 
     // set the moment the print stack first calls into our object: that is the proof the dialog is
     // really using us, and it is what the watchdog waits for.
@@ -140,11 +143,10 @@ mod win {
         }
     }
 
-    /// One line per step of the modern path, beside the exe. Never shown in the window.
+    /// One line per step of the modern path, in the app's own folder (never beside the exe, never in the window).
     pub(crate) fn plog(line: &str) {
         use std::io::Write;
-        let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf())) else { return };
-        let path = dir.join("ypdf-print-modern.txt");
+        let path = crate::app_dir().join("ypdf-print-modern.txt");
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
             let _ = writeln!(f, "[{:?}] {}", std::thread::current().id(), line);
         }
@@ -154,8 +156,7 @@ mod win {
     /// and is only cut when it gets big.
     pub(crate) fn plog_reset() {
         use std::io::Write;
-        let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf())) else { return };
-        let path = dir.join("ypdf-print-modern.txt");
+        let path = crate::app_dir().join("ypdf-print-modern.txt");
         let big = std::fs::metadata(&path).map(|m| m.len() > 512 * 1024).unwrap_or(false);
         if big {
             if let Ok(mut f) = std::fs::File::create(path) {
@@ -670,12 +671,12 @@ mod win {
     }
 
     /// The page as pixels, rendered at whatever resolution gives about `want_w` pixels across.
-    fn page_pixels(pdf: &PdfDocument<'static>, page: usize, want_w: u32) -> Option<(u32, u32, Vec<u8>)> {
+    fn page_pixels(pdf: &PdfDocument<'static>, page: usize, want_w: u32, cap: u32) -> Option<(u32, u32, Vec<u8>)> {
         let w_pt = {
             let p = pdf.pages().get(page as i32).ok()?;
             p.width().value.max(1.0)
         };
-        let want = want_w.clamp(16, MAX_PAGE_PX);
+        let want = want_w.clamp(16, cap);
         let dpi = ((want as f32 * 72.0 / w_pt).round() as u32).clamp(24, 1200);
         render_page_bgra(pdf, page, dpi)
     }
@@ -854,7 +855,7 @@ mod win {
         let job = job.clamp(1, total);
         let page = (job - 1) as usize;
         let pdf = &*o.state.pdf;
-        let (sw, sh, px) = page_pixels(pdf, page, dw).ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+        let (sw, sh, px) = page_pixels(pdf, page, dw, MAX_PAGE_PX).ok_or_else(|| windows::core::Error::from(E_FAIL))?;
         let img = scaled_topdown(&px, sw, sh, dw, dh);
         let (dev, ctx) = gpu_both(o)?;
         // DrawPage takes a surface it renders itself: a plain shader resource is not enough, the
@@ -945,8 +946,8 @@ mod win {
             if pages.len() > 150 {
                 want_w = want_w.min(1000);
             }
-            let (sw, sh, px) = page_pixels(pdf, page, want_w).ok_or_else(|| windows::core::Error::from(E_FAIL))?;
-            let dw = want_w.clamp(16, MAX_PAGE_PX);
+            let (sw, sh, px) = page_pixels(pdf, page, want_w, MAX_PRINT_PX).ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+            let dw = want_w.clamp(16, MAX_PRINT_PX);
             let dh = (((dw as f32) * ph / pw).round() as u32).max(16);
             let img = scaled_topdown(&px, sw, sh, dw, dh);
             let bmp_props = D2D1_BITMAP_PROPERTIES1 {

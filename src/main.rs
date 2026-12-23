@@ -5215,7 +5215,15 @@ impl App {
         let total = y + 20.0;
         // a panel click asks for a spot, not the top of the page: the frame is drawn where it landed
         let reveal_now = self.reveal;
-        let mut scroll = egui::ScrollArea::both().drag_to_scroll(self.mv.is_none() && self.hd.is_none() && !matches!(self.tool, Tool::Pencil | Tool::Highlight | Tool::Eraser | Tool::Shape | Tool::Measure | Tool::TextSel)).auto_shrink([false, false]).id_salt(("sc", d));
+        let bar_id = egui::Id::new(("psb", d));
+        let mut scroll = egui::ScrollArea::both().drag_to_scroll(self.mv.is_none() && self.hd.is_none() && !matches!(self.tool, Tool::Pencil | Tool::Highlight | Tool::Eraser | Tool::Shape | Tool::Measure | Tool::TextSel)).auto_shrink([false, false]).id_salt(("sc", d))
+            // the page view draws its own bar (below): egui's only shows while the pointer is over the area and is
+            // easy to miss on a page that fills the window
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+        if let Some(o) = ctx.data(|dd| dd.get_temp::<f32>(bar_id)) {
+            ctx.data_mut(|dd| dd.remove::<f32>(bar_id));
+            scroll = scroll.vertical_scroll_offset(o);
+        }
         if !single {
             if let Some(j) = self.docs[d].jump.take() {
                 let off = match self.docs[d].jump_y.take() {
@@ -5237,6 +5245,7 @@ impl App {
             rect
         });
         let content = out.inner;
+        page_bar(ui, area, &out, bar_id);
         let top = out.state.offset.y;
         ctx.data_mut(|dd| dd.insert_temp(egui::Id::new("scx"), out.state.offset.x));
         let vis_top = top;
@@ -12735,6 +12744,43 @@ fn rs_prep(ui: &egui::Ui, key: &str, sa: egui::ScrollArea) -> egui::ScrollArea {
         ui.ctx().data_mut(|d| d.remove::<f32>(id));
     }
     sa
+}
+
+/// The page view's scrollbar. It is there whenever the document is taller than the view, on the side the reading
+/// direction puts it (left in Arabic, right otherwise), and it is drawn as a thin rounded thumb in the app's own
+/// grey so it sits in the page area without a track frame.
+fn page_bar(ui: &egui::Ui, area: Rect, out: &egui::scroll_area::ScrollAreaOutput<Rect>, id: egui::Id) {
+    let vis = out.inner_rect;
+    let content = out.content_size.y;
+    if content <= vis.height() + 1.0 {
+        return;
+    }
+    let range = content - vis.height();
+    let th = (vis.height() * vis.height() / content).max(44.0).min(vis.height());
+    let off = out.state.offset.y.clamp(0.0, range);
+    let x = if rtl() { area.min.x + 4.0 } else { area.max.x - 12.0 };
+    let track = Rect::from_min_max(Pos2::new(x, vis.min.y + 4.0), Pos2::new(x + 8.0, vis.max.y - 4.0));
+    if track.height() < th + 1.0 {
+        return;
+    }
+    let ty = track.min.y + (track.height() - th) * (off / range);
+    let thumb = Rect::from_min_size(Pos2::new(track.min.x, ty), Vec2::new(track.width(), th));
+    let resp = ui.interact(track.expand2(Vec2::new(6.0, 0.0)), id, Sense::click_and_drag());
+    if resp.dragged() || resp.clicked() {
+        if let Some(p) = resp.interact_pointer_pos() {
+            let f = ((p.y - track.min.y - th / 2.0) / (track.height() - th).max(1.0)).clamp(0.0, 1.0);
+            ui.ctx().data_mut(|dd| dd.insert_temp(id, f * range));
+            ui.ctx().request_repaint();
+        }
+    }
+    let hot = resp.dragged() || resp.hovered();
+    let col = match (theme() == 1, hot) {
+        (true, false) => Color32::from_gray(148),
+        (true, true) => Color32::from_gray(104),
+        (false, false) => Color32::from_gray(112),
+        (false, true) => Color32::from_gray(158),
+    };
+    ui.painter().with_clip_rect(area).rect_filled(thumb, Rounding::same(4.0), col);
 }
 
 fn rs_bar<R>(ui: &mut egui::Ui, key: &str, bar: Rect, out: &egui::scroll_area::ScrollAreaOutput<R>) {

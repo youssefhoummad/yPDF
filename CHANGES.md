@@ -1,3 +1,42 @@
+# ypdf 2.0.0 — round five: a scrollbar in the page view
+
+`src/main.rs` only, and only the page view: `page_bar` (new) plus four lines around the reading area's scroll
+area. Nothing else in the app is touched, and the diff is `ypdf-fixes-7.diff` in this zip.
+
+## What was wrong
+
+The reading area scrolled with egui's own scrollbar, which is a thin floating bar that only appears while the
+pointer is over the area, and it was not being drawn at all on the page view: a document taller than the window
+could be scrolled with the wheel, the keyboard or the page buttons, with nothing on screen saying where in the
+file the reader was. The pages panel beside it did have a bar; the page itself did not.
+
+## What changed
+
+- `page_bar`: the page view draws its own scrollbar whenever the document is taller than the view. A thin
+  rounded thumb, no track, in the app's grey: 148 in the light theme, 112 in the dark one, darker while the
+  pointer is over it or it is being dragged. It is proportional to the document, with a 44 px floor so a long
+  book still leaves something to grab.
+- It sits on the side the reading direction puts it: the left edge in Arabic, the right edge in English, the
+  same side the panels' own bars use.
+- Clicking the track jumps to that place in the document, dragging the thumb scrolls with it.
+- egui's own bar is hidden in that area (`.scroll_bar_visibility(AlwaysHidden)`) so there is exactly one.
+- Nothing else moves: the bar is drawn over the page area's margin and reserves no width, so the page keeps the
+  size and position it had.
+
+## Checked, and how
+
+- `cargo test`: 98 passed, 0 failed (unchanged from round four; this round adds no test, it is a drawing change).
+- Built and run on Linux with the real pdfium, Arabic UI: a 16-page book in continuous scrolling shows the bar at
+  the left edge and it follows the position; clicking it at the middle of the track jumps to page 9 of 16;
+  a single page zoomed past the window height shows the longer thumb. Screenshots in the zip.
+- The Windows exe was cross-built with the recipe in `BUILD.md` and passes the workflow's runtime check.
+
+## Found and not changed
+
+- The page area can also scroll sideways when a page is wider than the window (zoomed in), and there is still no
+  horizontal bar there. Adding one changes the corner where the two bars meet, so it is left for a decision.
+- The panels keep egui's own scrollbar in English and the drawn one in Arabic, as before.
+
 # ypdf 2.0.0 — round four: what the writer does with a file that was itself updated
 
 This round touches `src/pdfinc.rs` (the in-house reader/writer) and `src/tests.rs` only. `Cargo.toml`,

@@ -1672,3 +1672,71 @@ fn page_pixels_come_out_bgra_with_the_bottom_row_first() {
     let out = super::print::bgra_flipped(&rgba, 2, 2);
     assert_eq!(out, vec![255, 0, 0, 255, 255, 255, 255, 255, 0, 0, 255, 255, 0, 255, 0, 255]);
 }
+
+// ---------------------------------------------------------------- the reader's own bookkeeping
+/// A one-page PDF built from raw parts, so a test can file an object at the wrong offset, leave a gap in the
+/// table, or put an object at a generation other than 0.
+fn mkpdf_raw(page_gen: u16, wrong_page_offset: bool, freed_four: bool) -> Vec<u8> {
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let bodies = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] >>",
+        "<< /Producer (ypdf test) >>",
+    ];
+    let mut off = [0usize; 4];
+    for (i, b) in bodies.iter().enumerate() {
+        off[i] = out.len();
+        let g = if i == 2 { page_gen } else { 0 };
+        out.extend_from_slice(format!("{} {} obj\n{}\nendobj\n", i + 1, g, b).as_bytes());
+    }
+    let x1 = out.len();
+    out.extend_from_slice(b"xref\n0 5\n0000000000 65535 f \n");
+    out.extend_from_slice(format!("{:010} 00000 n \n", off[0]).as_bytes());
+    out.extend_from_slice(format!("{:010} 00000 n \n", off[1]).as_bytes());
+    if wrong_page_offset {
+        // object 3 filed where object 1 sits: the entry leads to a different object
+        out.extend_from_slice(format!("{:010} {:05} n \n", off[0], page_gen).as_bytes());
+    } else {
+        out.extend_from_slice(format!("{:010} {:05} n \n", off[2], page_gen).as_bytes());
+    }
+    out.extend_from_slice(format!("{:010} 00000 n \n", off[3]).as_bytes());
+    out.extend_from_slice(format!("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n", x1).as_bytes());
+    if freed_four {
+        // a second revision that deletes object 4 and changes nothing else
+        let x2 = out.len();
+        out.extend_from_slice(b"xref\n4 1\n0000000000 65535 f \n");
+        out.extend_from_slice(format!("trailer\n<< /Size 5 /Root 1 0 R /Prev {} >>\nstartxref\n{}\n%%EOF\n", x1, x2).as_bytes());
+    }
+    out
+}
+
+#[test]
+fn a_cross_reference_offset_that_points_at_another_object_is_refused() {
+    let pdf = Pdf::open(mkpdf_raw(0, true, false)).unwrap();
+    assert!(pdf.get(1).is_some(), "the object at that offset is still readable under its own number");
+    assert!(pdf.get(3).is_none(), "an entry that leads to a different object must not hand that object back");
+}
+
+#[test]
+fn an_object_freed_in_a_later_revision_is_not_resurrected() {
+    let alive = Pdf::open(mkpdf_raw(0, false, false)).unwrap();
+    assert!(alive.get(4).is_some(), "the object is in the first revision");
+    let pdf = Pdf::open(mkpdf_raw(0, false, true)).unwrap();
+    assert!(pdf.get(4).is_none(), "a newer revision deleted object 4: an older revision must not bring it back");
+    assert!(pdf.get(1).is_some() && pdf.get(3).is_some(), "the objects the new revision keeps are still there");
+}
+
+#[test]
+fn a_page_at_a_generation_other_than_zero_keeps_it_when_written() {
+    let pdf = Pdf::open(mkpdf_raw(1, false, false)).unwrap();
+    let out = pdfinc::apply(&pdf, &[(0, vec![Ann::Note { pos: (0.5, 0.5), color: [255, 0, 0], text: "gen".into() }])], false).unwrap();
+    dump("generation", &out);
+    let txt = String::from_utf8_lossy(&out);
+    assert!(txt.contains("3 1 obj"), "the page object keeps its generation");
+    assert!(!txt.contains("3 0 obj"), "the page must not be written back as a generation-0 twin");
+    assert!(txt.contains("00001 n"), "the new table entry states the page's generation too");
+    let re = Pdf::open(out).unwrap();
+    assert_eq!(re.pages().len(), 1);
+    assert_eq!(annots_of(&re, 0).len(), 1, "the annotation is attached to the page the file refers to");
+}

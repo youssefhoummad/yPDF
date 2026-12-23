@@ -354,6 +354,10 @@ pub struct Pdf {
     pub xref_is_stream: bool,
     cache: std::cell::RefCell<HashMap<u32, Obj>>,
     ostm: std::cell::RefCell<HashMap<u32, std::sync::Arc<OStm>>>,
+    /// Generation of each object number, as the cross-reference table (or the object header) states it. A page or
+    /// annotation object that another program rewrote can sit at a generation other than 0, and the file refers to
+    /// it with that generation: writing it back as generation 0 would leave the reference pointing at nothing.
+    gen: std::cell::RefCell<HashMap<u32, u16>>,
 }
 
 /// Largest decoded size accepted for the structural streams this reader opens (cross-reference and object
@@ -430,10 +434,12 @@ impl Pdf {
         let mut p = P { d: &data[..], i: tail_start + pos + 9 };
         let last_xref = p.tok();
         let last_xref: usize = std::str::from_utf8(last_xref).ok().and_then(|s| s.parse().ok()).ok_or("bad startxref")?;
-        let mut pdf = Pdf { data: data.clone(), xref: HashMap::new(), trailer: vec![], last_xref, xref_is_stream: false, cache: Default::default(), ostm: Default::default() };
+        let mut pdf = Pdf { data: data.clone(), xref: HashMap::new(), trailer: vec![], last_xref, xref_is_stream: false, cache: Default::default(), ostm: Default::default(), gen: Default::default() };
         let mut off = last_xref;
         let mut first = true;
         let mut seen = std::collections::HashSet::new();
+        // objects a newer revision deleted: an older revision that still defines them must not bring them back
+        let mut freed = std::collections::HashSet::new();
         loop {
             if !seen.insert(off) || off >= data.len() {
                 break;
@@ -453,20 +459,34 @@ impl Pdf {
                     let cnt: u32 = std::str::from_utf8(p.tok()).ok().and_then(|s| s.parse().ok()).ok_or("bad xref")?;
                     for k in 0..cnt {
                         let o = std::str::from_utf8(p.tok()).ok().and_then(|s| s.parse::<usize>().ok()).ok_or("bad xref entry")?;
-                        let _g = p.tok();
+                        let g = std::str::from_utf8(p.tok()).ok().and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
                         let t = p.tok();
-                        if t == b"n" {
-                            pdf.xref.entry(start + k).or_insert(Ent::Off(o));
+                        let num = start.saturating_add(k);
+                        match t {
+                            b"n" => {
+                                if !freed.contains(&num) {
+                                    pdf.xref.entry(num).or_insert(Ent::Off(o));
+                                    pdf.gen.borrow_mut().entry(num).or_insert(g);
+                                }
+                            }
+                            // a free entry in a newer section deletes the object for good: an older section that
+                            // still defines it is history, not the current file
+                            b"f" => {
+                                if !pdf.xref.contains_key(&num) {
+                                    freed.insert(num);
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
                 tr = p.obj(0).ok_or("bad trailer")?;
                 if let Some(Obj::Int(x)) = tr.get("XRefStm") {
                     // hybrid file: entries of the stream take lower priority than the table
-                    let _ = pdf.read_xref_stream(*x as usize);
+                    let _ = pdf.read_xref_stream(*x as usize, &mut freed);
                 }
             } else {
-                tr = pdf.read_xref_stream(off)?;
+                tr = pdf.read_xref_stream(off, &mut freed)?;
                 if first {
                     pdf.xref_is_stream = true;
                 }
@@ -491,8 +511,8 @@ impl Pdf {
         Ok(pdf)
     }
 
-    fn read_xref_stream(&mut self, off: usize) -> Result<Obj, String> {
-        let o = self.parse_at(off, false).ok_or("bad xref stream")?;
+    fn read_xref_stream(&mut self, off: usize, freed: &mut std::collections::HashSet<u32>) -> Result<Obj, String> {
+        let o = self.parse_at(off, false).ok_or("bad xref stream")?.2;
         let Obj::Stream(d, raw) = &o else { return Err("xref not a stream".into()) };
         let dict = Obj::Dict(d.clone());
         let mut data = if dict.get("Filter").is_some() { inflate(raw).ok_or("xref inflate")? } else { raw.clone() };
@@ -533,10 +553,21 @@ impl Pdf {
                 let num = ch[0].saturating_add(k);
                 match t {
                     1 => {
-                        self.xref.entry(num).or_insert(Ent::Off(f2 as usize));
+                        if !freed.contains(&num) {
+                            self.xref.entry(num).or_insert(Ent::Off(f2 as usize));
+                            self.gen.borrow_mut().entry(num).or_insert(f3 as u16);
+                        }
                     }
                     2 => {
-                        self.xref.entry(num).or_insert(Ent::InStm(f2 as u32, f3 as u32));
+                        if !freed.contains(&num) {
+                            self.xref.entry(num).or_insert(Ent::InStm(f2 as u32, f3 as u32));
+                        }
+                    }
+                    // type 0 is a free entry: this revision deleted the object
+                    0 => {
+                        if !self.xref.contains_key(&num) {
+                            freed.insert(num);
+                        }
                     }
                     _ => {}
                 }
@@ -551,7 +582,7 @@ impl Pdf {
     fn len_of(&self, n: u32) -> usize {
         match self.xref.get(&n) {
             Some(Ent::Off(o)) => match self.parse_at(*o, false) {
-                Some(Obj::Int(l)) => l.max(0) as usize,
+                Some((_, _, Obj::Int(l))) => l.max(0) as usize,
                 _ => 0,
             },
             _ => 0,
@@ -587,10 +618,10 @@ impl Pdf {
     }
 
     /// Parses "n g obj ... endobj" at an offset.
-    fn parse_at(&self, off: usize, resolve_len: bool) -> Option<Obj> {
+    fn parse_at(&self, off: usize, resolve_len: bool) -> Option<(u32, u16, Obj)> {
         let mut p = P { d: &self.data, i: off };
-        let _n = p.tok();
-        let _g = p.tok();
+        let n: u32 = std::str::from_utf8(p.tok()).ok()?.trim().parse().ok()?;
+        let g: u16 = std::str::from_utf8(p.tok()).ok()?.trim().parse().ok()?;
         if p.tok() != b"obj" {
             return None;
         }
@@ -619,9 +650,9 @@ impl Pdf {
                 let end = self.data[s..].windows(9).position(|w| w == b"endstream").map(|x| x + s).unwrap_or(self.data.len());
                 len = end - s;
             }
-            return Some(Obj::Stream(d, self.data[s..s + len].to_vec()));
+            return Some((n, g, Obj::Stream(d, self.data[s..s + len].to_vec())));
         }
-        Some(o)
+        Some((n, g, o))
     }
 
     pub fn get(&self, n: u32) -> Option<Obj> {
@@ -629,7 +660,16 @@ impl Pdf {
             return Some(o.clone());
         }
         let r = match *self.xref.get(&n)? {
-            Ent::Off(o) => self.parse_at(o, true),
+            Ent::Off(o) => {
+                // the offset must lead to the object it is filed under: a damaged cross-reference would otherwise
+                // hand back a different object, and a save would then rewrite that one
+                let (m, g, o) = self.parse_at(o, true)?;
+                if m != n {
+                    return None;
+                }
+                self.gen.borrow_mut().entry(n).or_insert(g);
+                Some(o)
+            }
             Ent::InStm(sn, idx) => {
                 let st = self.obj_stream(sn)?;
                 let (_, bo) = *st.offs.get(idx as usize)?;
@@ -694,7 +734,7 @@ impl Pdf {
 pub struct Inc<'a> {
     pub pdf: &'a Pdf,
     next: u32,
-    objs: Vec<(u32, Vec<u8>)>,
+    objs: Vec<(u32, u16, Vec<u8>)>,
     /// Replacement for the trailer /Info entry (only set when a new Info object is created).
     info: Option<Obj>,
 }
@@ -712,19 +752,22 @@ impl<'a> Inc<'a> {
     pub fn set(&mut self, n: u32, o: &Obj) {
         let mut b = Vec::new();
         ser(o, &mut b);
-        self.objs.retain(|(k, _)| *k != n);
-        self.objs.push((n, b));
+        // the object's own generation is kept: the file refers to it as "n g R", so a replacement written as
+        // generation 0 would answer no reference in that file
+        let g = self.pdf.gen.borrow().get(&n).copied().unwrap_or(0);
+        self.objs.retain(|(k, _, _)| *k != n);
+        self.objs.push((n, g, b));
     }
     pub fn finish(mut self) -> Vec<u8> {
         let mut out = (*self.pdf.data).clone();
         if out.last() != Some(&10) {
             out.push(10);
         }
-        self.objs.sort_by_key(|(n, _)| *n);
-        let mut offs: Vec<(u32, usize)> = vec![];
-        for (n, b) in &self.objs {
-            offs.push((*n, out.len()));
-            out.extend_from_slice(format!("{} 0 obj\n", n).as_bytes());
+        self.objs.sort_by_key(|(n, _, _)| *n);
+        let mut offs: Vec<(u32, u16, usize)> = vec![];
+        for (n, g, b) in &self.objs {
+            offs.push((*n, *g, out.len()));
+            out.extend_from_slice(format!("{} {} obj\n", n, g).as_bytes());
             out.extend_from_slice(b);
             out.extend_from_slice(b"\nendobj\n");
         }
@@ -741,8 +784,8 @@ impl<'a> Inc<'a> {
         if self.pdf.xref_is_stream {
             // cross-reference stream: type 1 entries, W [1 4 2]
             let xr = size;
-            offs.push((xr, xpos));
-            offs.sort_by_key(|(n, _)| *n);
+            offs.push((xr, 0, xpos));
+            offs.sort_by_key(|(n, _, _)| *n);
             let mut idx: Vec<Obj> = vec![];
             let mut data: Vec<u8> = vec![];
             let mut k = 0;
@@ -755,8 +798,8 @@ impl<'a> Inc<'a> {
                 idx.push(Obj::Int((j - k + 1) as i64));
                 for e in &offs[k..=j] {
                     data.push(1);
-                    data.extend_from_slice(&(e.1 as u32).to_be_bytes());
-                    data.extend_from_slice(&0u16.to_be_bytes());
+                    data.extend_from_slice(&(e.2 as u32).to_be_bytes());
+                    data.extend_from_slice(&e.1.to_be_bytes());
                 }
                 k = j + 1;
             }
@@ -779,7 +822,7 @@ impl<'a> Inc<'a> {
                 }
                 out.extend_from_slice(format!("{} {}\n", offs[k].0, j - k + 1).as_bytes());
                 for e in &offs[k..=j] {
-                    out.extend_from_slice(format!("{:010} 00000 n \n", e.1).as_bytes());
+                    out.extend_from_slice(format!("{:010} {:05} n \n", e.2, e.1).as_bytes());
                 }
                 k = j + 1;
             }
@@ -1639,7 +1682,7 @@ mod hostile_input {
 
     #[test]
     fn an_object_stream_that_sits_inside_itself_is_refused() {
-        let mut p = Pdf { data: Default::default(), xref: HashMap::new(), trailer: vec![], last_xref: 0, xref_is_stream: false, cache: Default::default(), ostm: Default::default() };
+        let mut p = Pdf { data: Default::default(), xref: HashMap::new(), trailer: vec![], last_xref: 0, xref_is_stream: false, cache: Default::default(), ostm: Default::default(), gen: Default::default() };
         p.xref.insert(5, Ent::InStm(5, 0));
         assert!(p.get(5).is_none());
         p.xref.insert(6, Ent::InStm(7, 0));

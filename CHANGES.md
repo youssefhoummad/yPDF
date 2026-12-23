@@ -12,23 +12,29 @@ file the reader was. The pages panel beside it did have a bar; the page itself d
 
 ## What changed
 
-- `page_bar`: the page view draws its own scrollbar whenever the document is taller than the view. A thin
-  rounded thumb, no track, in the app's grey: 148 in the light theme, 112 in the dark one, darker while the
-  pointer is over it or it is being dragged. It is proportional to the document, with a 44 px floor so a long
-  book still leaves something to grab.
-- It sits on the side the reading direction puts it: the left edge in Arabic, the right edge in English, the
-  same side the panels' own bars use.
+- `page_bar`: the page view draws its own vertical scrollbar whenever the document is taller than the view. A
+  12 px track with a quiet grey groove and a rounded thumb in the app's grey (132 in the light theme, 118 in the
+  dark one, darker while the pointer is over it or it is being dragged). The thumb is proportional to the
+  document with a 48 px floor so a long book still leaves something to grab.
+- It sits at the end side of the reading area: the right edge in Arabic, the left edge in English. That is the
+  side away from the floating toolbars, which take the start edge (top left in Arabic, top right in English),
+  and it is where the reader's eye already is in an Arabic page.
+- It is drawn 44 px in from the page area's edge in Arabic (32 px in English) so it clears the pages panel's own
+  bar beside it, and the groove is what tells the two apart at a glance.
 - Clicking the track jumps to that place in the document, dragging the thumb scrolls with it.
-- egui's own bar is hidden in that area (`.scroll_bar_visibility(AlwaysHidden)`) so there is exactly one.
+- It is there whenever the document is taller than the view, whatever the pointer is doing: egui's own bar is
+  hidden in that area (`.scroll_bar_visibility(AlwaysHidden)`) so there is exactly one.
 - Nothing else moves: the bar is drawn over the page area's margin and reserves no width, so the page keeps the
   size and position it had.
 
 ## Checked, and how
 
 - `cargo test`: 98 passed, 0 failed (unchanged from round four; this round adds no test, it is a drawing change).
-- Built and run on Linux with the real pdfium, Arabic UI: a 16-page book in continuous scrolling shows the bar at
-  the left edge and it follows the position; clicking it at the middle of the track jumps to page 9 of 16;
-  a single page zoomed past the window height shows the longer thumb. Screenshots in the zip.
+- Built and run on Linux with the real pdfium, Arabic UI, pointer parked over the pages panel:
+  - a 16-page book in continuous scrolling shows the bar at the reading area's right edge, thumb at the top;
+  - clicking the middle of the track jumped the document to page 9 of 16 and the thumb moved with it;
+  - one page zoomed past the window height shows the longer thumb.
+  Screenshots in the zip.
 - The Windows exe was cross-built with the recipe in `BUILD.md` and passes the workflow's runtime check.
 
 ## Found and not changed

@@ -12756,15 +12756,17 @@ fn page_bar(ui: &egui::Ui, area: Rect, out: &egui::scroll_area::ScrollAreaOutput
         return;
     }
     let range = content - vis.height();
-    let th = (vis.height() * vis.height() / content).max(44.0).min(vis.height());
+    let th = (vis.height() * vis.height() / content).max(48.0).min(vis.height());
     let off = out.state.offset.y.clamp(0.0, range);
-    let x = if rtl() { area.min.x + 4.0 } else { area.max.x - 12.0 };
-    let track = Rect::from_min_max(Pos2::new(x, vis.min.y + 4.0), Pos2::new(x + 8.0, vis.max.y - 4.0));
+    // the side away from the floating toolbars (they sit at the start edge: top left in Arabic, top right in
+    // English), and a little in from the frame so the thumb reads as a bar and not as part of the frame
+    let x = if rtl() { area.max.x - 44.0 } else { area.min.x + 32.0 };
+    let track = Rect::from_min_max(Pos2::new(x, vis.min.y + 6.0), Pos2::new(x + 12.0, vis.max.y - 6.0));
     if track.height() < th + 1.0 {
         return;
     }
     let ty = track.min.y + (track.height() - th) * (off / range);
-    let thumb = Rect::from_min_size(Pos2::new(track.min.x, ty), Vec2::new(track.width(), th));
+    let thumb = Rect::from_min_size(Pos2::new(track.min.x + 2.0, ty), Vec2::new(track.width() - 4.0, th));
     let resp = ui.interact(track.expand2(Vec2::new(6.0, 0.0)), id, Sense::click_and_drag());
     if resp.dragged() || resp.clicked() {
         if let Some(p) = resp.interact_pointer_pos() {
@@ -12775,12 +12777,15 @@ fn page_bar(ui: &egui::Ui, area: Rect, out: &egui::scroll_area::ScrollAreaOutput
     }
     let hot = resp.dragged() || resp.hovered();
     let col = match (theme() == 1, hot) {
-        (true, false) => Color32::from_gray(148),
-        (true, true) => Color32::from_gray(104),
-        (false, false) => Color32::from_gray(112),
-        (false, true) => Color32::from_gray(158),
+        (true, false) => Color32::from_gray(132),
+        (true, true) => Color32::from_gray(96),
+        (false, false) => Color32::from_gray(118),
+        (false, true) => Color32::from_gray(162),
     };
-    ui.painter().with_clip_rect(area).rect_filled(thumb, Rounding::same(4.0), col);
+    let p = ui.painter().with_clip_rect(area);
+    // a very quiet track: it is what tells this bar apart from the pages panel's bare thumb beside it
+    p.rect_filled(track, Rounding::same(6.0), Color32::from_gray(150).linear_multiply(0.70));
+    p.rect_filled(thumb, Rounding::same(4.0), col);
 }
 
 fn rs_bar<R>(ui: &mut egui::Ui, key: &str, bar: Rect, out: &egui::scroll_area::ScrollAreaOutput<R>) {

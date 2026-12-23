@@ -16,11 +16,11 @@ file the reader was. The pages panel beside it did have a bar; the page itself d
   12 px track with a quiet grey groove and a rounded thumb in the app's grey (132 in the light theme, 118 in the
   dark one, darker while the pointer is over it or it is being dragged). The thumb is proportional to the
   document with a 48 px floor so a long book still leaves something to grab.
-- It sits at the end side of the reading area: the right edge in Arabic, the left edge in English. That is the
-  side away from the floating toolbars, which take the start edge (top left in Arabic, top right in English),
-  and it is where the reader's eye already is in an Arabic page.
-- It is drawn 44 px in from the page area's edge in Arabic (32 px in English) so it clears the pages panel's own
-  bar beside it, and the groove is what tells the two apart at a glance.
+- It sits at the far edge of the reading area: the left edge in Arabic, the right edge in English, which is where
+  he wants it.
+- The three floating pills that used to hug that edge now start 18 px further in, so the bar has its own lane and
+  nothing covers it: the undo/redo pill and the annotations pill at the top, and the page counter with the zoom
+  buttons at the bottom. Their size, contents and spacing are unchanged; only the distance from the edge moved.
 - Clicking the track jumps to that place in the document, dragging the thumb scrolls with it.
 - It is there whenever the document is taller than the view, whatever the pointer is doing: egui's own bar is
   hidden in that area (`.scroll_bar_visibility(AlwaysHidden)`) so there is exactly one.

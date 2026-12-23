@@ -7195,7 +7195,7 @@ impl App {
             let kb_ok = !ctx.wants_keyboard_input() && self.tb_edit.is_none() && self.editing.is_none();
             let kb_redo = kb_ok && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z) || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y));
             let kb_undo = kb_ok && !kb_redo && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z));
-            egui::Area::new(egui::Id::new("undo")).fixed_pos(Pos2::new(if rtl() { area.min.x + 12.0 } else { area.max.x - 132.0 }, area.min.y + 10.0)).order(egui::Order::Foreground).show(ctx, |ui| { vid_p(ui, 12.0, |ui| {
+            egui::Area::new(egui::Id::new("undo")).fixed_pos(Pos2::new(if rtl() { area.min.x + 30.0 } else { area.max.x - 150.0 }, area.min.y + 10.0)).order(egui::Order::Foreground).show(ctx, |ui| { vid_p(ui, 12.0, |ui| {
                 pill(ui, &mut |ui| {
                     hz(ui, |ui| {
                         if icon_btn(ui, Icon::Undo, false).on_hover_text(tr("Undo")).clicked() || kb_undo {
@@ -7253,7 +7253,7 @@ impl App {
             })});
             // collapsed annotation bar: the button that brings it back, under undo / save
             if self.annot_hidden {
-                egui::Area::new(egui::Id::new("annshow")).fixed_pos(Pos2::new(if rtl() { area.min.x + 12.0 } else { area.max.x - 132.0 }, area.min.y + 64.0)).order(egui::Order::Foreground).show(ctx, |ui| { vid_p(ui, 12.0, |ui| {
+                egui::Area::new(egui::Id::new("annshow")).fixed_pos(Pos2::new(if rtl() { area.min.x + 30.0 } else { area.max.x - 150.0 }, area.min.y + 64.0)).order(egui::Order::Foreground).show(ctx, |ui| { vid_p(ui, 12.0, |ui| {
                     pill(ui, &mut |ui| {
                         let g = ui.painter().layout_no_wrap(tr("Comment tools"), FontId::proportional(13.0), c_txt());
                         let (r, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 48.0, 34.0), Sense::click());
@@ -7270,7 +7270,7 @@ impl App {
             // bottom right: page counter + zoom
             let n = self.docs[d].sizes.len();
             let cur = self.docs[d].current + 1;
-            egui::Area::new(egui::Id::new("zoom")).anchor(ax(Align2::RIGHT_BOTTOM), Vec2::new(sx(-12.0), -12.0)).order(egui::Order::Foreground).show(ctx, |ui| { vid_p(ui, 12.0, |ui| {
+            egui::Area::new(egui::Id::new("zoom")).anchor(ax(Align2::RIGHT_BOTTOM), Vec2::new(sx(-30.0), -12.0)).order(egui::Order::Foreground).show(ctx, |ui| { vid_p(ui, 12.0, |ui| {
                 pill(ui, &mut |ui| {
                     hz(ui, |ui| {
                         if icon_btn(ui, Icon::ChevL, false).on_hover_text(tr("Previous page")).clicked() {
@@ -12760,7 +12760,7 @@ fn page_bar(ui: &egui::Ui, area: Rect, out: &egui::scroll_area::ScrollAreaOutput
     let off = out.state.offset.y.clamp(0.0, range);
     // the side away from the floating toolbars (they sit at the start edge: top left in Arabic, top right in
     // English), and a little in from the frame so the thumb reads as a bar and not as part of the frame
-    let x = if rtl() { area.max.x - 44.0 } else { area.min.x + 32.0 };
+    let x = if rtl() { area.min.x + 4.0 } else { area.max.x - 16.0 };
     let track = Rect::from_min_max(Pos2::new(x, vis.min.y + 6.0), Pos2::new(x + 12.0, vis.max.y - 6.0));
     if track.height() < th + 1.0 {
         return;

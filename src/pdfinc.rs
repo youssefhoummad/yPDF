@@ -1525,6 +1525,55 @@ fn end_ops(tip: (f64, f64), other: (f64, f64), style: u8, w: f64, filled: bool) 
 pub const INFO_KEYS: [&str; 4] = ["Title", "Author", "Subject", "Keywords"];
 
 /// Decodes a PDF text string: UTF-16BE (BOM FE FF), UTF-16LE (FF FE), UTF-8 (BOM) or PDFDocEncoding (taken as Latin-1).
+/// One byte of PDFDocEncoding, the encoding a plain (non-UTF-16) PDF text string uses. It is Latin-1 everywhere
+/// except two ranges, where a title written by another program would otherwise show up as a control character or
+/// the wrong symbol.
+pub fn pdfdoc_char(b: u8) -> char {
+    match b {
+        0x18 => '\u{2d8}',
+        0x19 => '\u{2c7}',
+        0x1a => '\u{2c6}',
+        0x1b => '\u{2d9}',
+        0x1c => '\u{2dd}',
+        0x1d => '\u{2db}',
+        0x1e => '\u{2da}',
+        0x1f => '\u{2dc}',
+        0x80 => '\u{2022}',
+        0x81 => '\u{2020}',
+        0x82 => '\u{2021}',
+        0x83 => '\u{2026}',
+        0x84 => '\u{2014}',
+        0x85 => '\u{2013}',
+        0x86 => '\u{192}',
+        0x87 => '\u{2044}',
+        0x88 => '\u{2039}',
+        0x89 => '\u{203a}',
+        0x8a => '\u{2212}',
+        0x8b => '\u{2030}',
+        0x8c => '\u{201e}',
+        0x8d => '\u{201c}',
+        0x8e => '\u{201d}',
+        0x8f => '\u{2018}',
+        0x90 => '\u{2019}',
+        0x91 => '\u{201a}',
+        0x92 => '\u{2122}',
+        0x93 => '\u{fb01}',
+        0x94 => '\u{fb02}',
+        0x95 => '\u{141}',
+        0x96 => '\u{152}',
+        0x97 => '\u{160}',
+        0x98 => '\u{178}',
+        0x99 => '\u{17d}',
+        0x9a => '\u{131}',
+        0x9b => '\u{142}',
+        0x9c => '\u{153}',
+        0x9d => '\u{161}',
+        0x9e => '\u{17e}',
+        0xa0 => '\u{20ac}',
+        _ => b as char,
+    }
+}
+
 pub fn pdf_text(b: &[u8]) -> String {
     if b.starts_with(&[0xFE, 0xFF]) {
         let u: Vec<u16> = b[2..].chunks(2).filter(|c| c.len() == 2).map(|c| ((c[0] as u16) << 8) | c[1] as u16).collect();
@@ -1535,7 +1584,7 @@ pub fn pdf_text(b: &[u8]) -> String {
     } else if b.starts_with(&[0xEF, 0xBB, 0xBF]) {
         String::from_utf8_lossy(&b[3..]).to_string()
     } else {
-        b.iter().map(|&c| c as char).collect()
+        b.iter().map(|&c| pdfdoc_char(c)).collect()
     }
 }
 

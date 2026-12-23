@@ -1,3 +1,74 @@
+# ypdf 2.0.0 — round four: what the writer does with a file that was itself updated
+
+This round touches `src/pdfinc.rs` (the in-house reader/writer) and `src/tests.rs` only. `Cargo.toml`,
+`Cargo.lock`, `build.rs`, `assets/`, `ui/` and every screen are untouched: the look and the behaviour are the
+same, and the diff is `ypdf-fixes-6.diff` in this zip.
+
+## 1. An object keeps its own generation when it is written
+
+`src/pdfinc.rs`, `Pdf::open` records the generation each object number sits at, and `Inc::set` writes the
+object back at that generation instead of always at generation 0.
+
+A PDF can hold an object at a generation other than 0 (`3 1 obj`), and the file then refers to it as
+`3 1 R`. That happens in files another program already saved, and in scanned books that came through an
+editor. When such a page was rewritten by a save, it was written as `3 0 obj` and the new table entry said
+generation 0, so the file's own `3 1 R` no longer answered: the page came back without the annotations that
+had just been saved. A reader that resolves references strictly (poppler does) shows the page bare.
+
+    before:  the page is written as "3 0 obj", the table entry says 00000, the annotation is gone in a
+             render of the saved file
+    after:   "3 1 obj" and a table entry that says 00001, and the annotation is there
+
+Test: `a_page_at_a_generation_other_than_zero_keeps_it_when_written` (no pdfium needed).
+
+## 2. A cross-reference entry that leads to another object is refused
+
+`src/pdfinc.rs`, `parse_at` now reads the object number in the header, and `Pdf::get` refuses an entry whose
+offset leads to a different object. Before, a damaged table handed back whatever object sat at that offset,
+and a save would then have rewritten that object, which is a corrupted file rather than an error.
+
+Test: `a_cross_reference_offset_that_points_at_another_object_is_refused`.
+
+## 3. An object a newer revision deleted stays deleted
+
+`src/pdfinc.rs`, `Pdf::open` and `read_xref_stream` now record free entries (`f` in a table, type 0 in a
+cross-reference stream) and refuse to take an older revision's definition of that number. Before, the free
+entry was skipped, so the previous revision's copy of the object was used: a page or an annotation the file
+had deleted came back.
+
+Test: `an_object_freed_in_a_later_revision_is_not_resurrected`.
+
+## 4. A plain PDF text string is PDFDocEncoding, not Latin-1
+
+`src/pdfinc.rs` `pdfdoc_char`, used by `pdf_text` and by `pdf_text_dec` in `src/main.rs`. The two ranges that
+differ from Latin-1 (0x18-0x1F and 0x80-0xA0) are mapped, so a title or an author written by another program
+shows its dash, its quotes and its euro sign instead of a control character.
+
+Test: `pdfdoc_encoding_is_not_latin1_in_its_two_special_ranges`.
+
+## Checked, and how
+
+- `cargo test`: **98 passed, 0 failed** (94 before this round).
+- Reverting only `src/pdfinc.rs` to the previous commit makes exactly the four new tests fail, so they test
+  the fixes rather than passing beside them.
+- The app was built and run on Linux with the real pdfium: the window, the Arabic UI, the page view, the
+  thumbnails and the annotation toolbar come up as before (screenshots in the zip).
+- The Windows exe was cross-built with the recipe in `BUILD.md` (MSVC libraries, `rust-lld`, static CRT) and
+  passes the workflow's check: it imports nothing from the VC++ runtime.
+- **Not done here:** the exe was not run on a Windows machine in this environment, so the printing path and
+  the default-app registration are compile-checked only, as they were in the previous round.
+
+## Found and not changed
+
+- Saving still runs on the UI thread, and still reads the file from disk at save time rather than using the
+  bytes the tab has open. On a file that changed on disk between open and save (a synced folder), the
+  annotations are applied to the new content. Fixing that changes the save path itself, so it is left for a
+  round of its own.
+- The space threshold for text copied out of a PDF (0.45 x the median character height) is unchanged; the
+  note about joined words in the previous round still stands.
+- The Linux build reports 15 warnings, all of them Windows-only code compiled on Linux (`print.rs`,
+  `print_modern.rs`, `defapp.rs`, `explorer_path`). They do not appear in the Windows build.
+
 # ypdf 2.0.0 — round three: the file is copied once, not six times
 
 `Cargo.toml` and `Cargo.lock` are untouched. The diff of this round is `ypdf-fixes-3.diff` in this zip.

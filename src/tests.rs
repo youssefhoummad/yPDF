@@ -1678,11 +1678,12 @@ fn page_pixels_come_out_bgra_with_the_bottom_row_first() {
 /// table, or put an object at a generation other than 0.
 fn mkpdf_raw(page_gen: u16, wrong_page_offset: bool, freed_four: bool) -> Vec<u8> {
     let mut out = b"%PDF-1.4\n".to_vec();
+    // the page is referred to with its own generation, the way a file that another program updated does it
     let bodies = [
-        "<< /Type /Catalog /Pages 2 0 R >>",
-        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] >>",
-        "<< /Producer (ypdf test) >>",
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        format!("<< /Type /Pages /Kids [3 {} R] /Count 1 >>", page_gen),
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] >>"),
+        "<< /Producer (ypdf test) >>".to_string(),
     ];
     let mut off = [0usize; 4];
     for (i, b) in bodies.iter().enumerate() {
@@ -1739,4 +1740,16 @@ fn a_page_at_a_generation_other_than_zero_keeps_it_when_written() {
     let re = Pdf::open(out).unwrap();
     assert_eq!(re.pages().len(), 1);
     assert_eq!(annots_of(&re, 0).len(), 1, "the annotation is attached to the page the file refers to");
+}
+
+#[test]
+fn pdfdoc_encoding_is_not_latin1_in_its_two_special_ranges() {
+    // a title another program wrote as a plain PDF string: 0x84 em dash, 0x90 right quote, 0xA0 euro
+    assert_eq!(pdfinc::pdf_text(&[0x41, 0x84, 0x42]), "A\u{2014}B");
+    assert_eq!(pdfinc::pdf_text(&[0x90]), "\u{2019}");
+    assert_eq!(pdfinc::pdf_text(&[0xa0]), "\u{20ac}");
+    assert_eq!(pdfinc::pdf_text(&[0x1a]), "\u{2c6}");
+    // ordinary Latin-1 and Arabic UTF-16 text are untouched
+    assert_eq!(pdfinc::pdf_text(b"ab"), "ab");
+    assert_eq!(pdfinc::pdf_text(&[0xc3]), "\u{c3}");
 }

@@ -2968,7 +2968,7 @@ fn pdf_text_dec(b: &[u8]) -> String {
     if b.iter().any(|&x| x >= 0x80) {
         if let Ok(t) = std::str::from_utf8(b) { return t.to_string(); }
     }
-    b.iter().map(|&x| x as char).collect()
+    b.iter().map(|&x| pdfinc::pdfdoc_char(x)).collect()
 }
 
 fn disk_annots(data: &Arc<Vec<u8>>) -> Vec<Vec<DiskAnn>> {

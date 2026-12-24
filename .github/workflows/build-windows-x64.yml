@@ -64,76 +64,16 @@ jobs:
           Get-ChildItem dist | Format-Table Name, Length
           Get-FileHash dist/ypdf.exe -Algorithm SHA256 | Format-List
 
-      # Signs dist/ypdf.exe with the project's own self-signed certificate. The PFX and its password exist
-      # only as repository secrets; the PFX is written into the runner's temp folder for this step and
-      # deleted before anything is uploaded, so no key material can reach a log or an artifact. The public
-      # certificate is exported to the temp folder as yPDF-codesigning.cer, trusted on this throwaway runner
-      # only so the signature can be verified the same way a machine that installed the certificate does.
-      - name: Sign the exe with the project certificate
-        shell: pwsh
-        env:
-          PFX_BASE64: ${{ secrets.YPDF_CODESIGN_PFX_BASE64 }}
-          PFX_PASSWORD: ${{ secrets.YPDF_CODESIGN_PFX_PASSWORD }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          if (-not $env:PFX_BASE64) { throw 'secret YPDF_CODESIGN_PFX_BASE64 is not set' }
-          if (-not $env:PFX_PASSWORD) { throw 'secret YPDF_CODESIGN_PFX_PASSWORD is not set' }
-          $pfx = Join-Path $env:RUNNER_TEMP 'codesign.pfx'
-          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:PFX_BASE64))
-          try {
-            $sec = ConvertTo-SecureString -String $env:PFX_PASSWORD -AsPlainText -Force
-            $cert = Get-PfxCertificate -FilePath $pfx -Password $sec
-            $cer = Join-Path $env:RUNNER_TEMP 'yPDF-codesigning.cer'
-            Export-Certificate -Cert $cert -FilePath $cer -Type CERT | Out-Null
-            Import-Certificate -FilePath $cer -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
-            $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' |
-              Sort-Object FullName -Descending | Select-Object -First 1
-            if (-not $signtool) { throw 'signtool.exe not found' }
-            & $signtool.FullName sign /fd SHA256 /f $pfx /p $env:PFX_PASSWORD dist/ypdf.exe
-            if ($LASTEXITCODE -ne 0) { throw "signtool sign failed with exit code $LASTEXITCODE" }
-            & $signtool.FullName verify /pa /v dist/ypdf.exe
-            if ($LASTEXITCODE -ne 0) { throw "signtool verify failed with exit code $LASTEXITCODE" }
-          } finally {
-            Remove-Item $pfx -Force -ErrorAction SilentlyContinue
-          }
-          $sig = Get-AuthenticodeSignature dist/ypdf.exe
-          if ($sig.Status -ne 'Valid') { throw "signature status is $($sig.Status)" }
-          Write-Host "signed by $($sig.SignerCertificate.Subject), sha1 thumbprint $($sig.SignerCertificate.Thumbprint)"
-          Get-FileHash dist/ypdf.exe -Algorithm SHA256 | Format-List
-
       - name: Artifact
         uses: actions/upload-artifact@v4
         with:
           name: ypdf-windows-x64
           path: dist/
 
-      # The release text is written here rather than typed into the GitHub form, so the sizes and the hash
-      # on the release page always describe the files attached to it.
-      - name: Release notes (tags only)
-        if: startsWith(github.ref, 'refs/tags/')
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $exe = Get-Item dist/ypdf.exe
-          $dll = Get-Item dist/pdfium.dll
-          $sha = (Get-FileHash dist/ypdf.exe -Algorithm SHA256).Hash.ToLower()
-          $sig = Get-AuthenticodeSignature dist/ypdf.exe
-          if ($sig.Status -ne 'Valid') { throw "signature status is $($sig.Status)" }
-          $thumb = $sig.SignerCertificate.Thumbprint
-          $lines = @(
-            'Windows x64 build: unzip and keep ypdf.exe next to pdfium.dll.',
-            "ypdf.exe $($exe.Length) bytes, sha256 $sha",
-            "pdfium.dll $($dll.Length) bytes",
-            "Signed with a self-signed certificate (CN=yPDF, sha1 thumbprint $thumb): Windows shows an unknown publisher until that certificate is installed in Trusted Root Certification Authorities. yPDF-codesigning.cer is attached."
-          )
-          Set-Content -Path release-notes.md -Value $lines -Encoding utf8
-
       - name: Release (tags only)
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          body_path: release-notes.md
           files: |
             dist/ypdf.exe
             dist/pdfium.dll
-            ${{ runner.temp }}/yPDF-codesigning.cer
